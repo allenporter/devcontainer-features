@@ -69,7 +69,7 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "peer": {
                     "type": "string",
-                    "description": "Target peer name (e.g. 'ws-home-assistant' or 'home-assistant').",
+                    "description": "Target peer name (e.g. 'ws-backend' or 'backend').",
                 },
                 "prompt": {
                     "type": "string",
@@ -102,10 +102,6 @@ TOOLS: list[dict[str, Any]] = [
                 "max_hops": {
                     "type": "integer",
                     "description": "Maximum peer delegation hops (default 3, max 6).",
-                },
-                "cc_discord_channel": {
-                    "type": "string",
-                    "description": "Optional numeric Discord channel ID to cc a 1-line completion notice.",
                 },
             },
             "required": ["peer", "prompt"],
@@ -355,10 +351,6 @@ def dispatch_tool(
                 "refusing chained delegation."
             )
 
-        cc_channel = str(args.get("cc_discord_channel") or "").strip()
-        if cc_channel and (not cc_channel.isdigit() or len(cc_channel) < 15 or len(cc_channel) > 22):
-            raise ValueError("cc_discord_channel must be a valid numeric Discord snowflake ID")
-
         task_id = uuid.uuid4().hex
         callback_url = build_self_callback_url(cfg, port=local_port)
 
@@ -375,7 +367,6 @@ def dispatch_tool(
             max_hops=max_hops,
             caller_conversation_id=caller_conv_id,
             callback_url=callback_url,
-            cc_discord_channel=cc_channel,
         )
 
         payload = {

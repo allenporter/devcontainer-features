@@ -6,7 +6,7 @@
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "List all sibling devcontainer peers on the mesh and show which are online",
-    "Ask ws-home-assistant to summarize open local changes and branch status",
+    "Ask a sibling devcontainer peer to summarize open local changes and branch status",
     "Check status of recent inter-container mesh delegations"
   ]
 }

@@ -46,12 +46,11 @@ def resolve_secrets_path(
     *,
     env: Mapping[str, str] | None = None,
 ) -> Path:
-    """Resolve `secrets.env` from explicit arg, `MESH_SECRETS_FILE`, or `ASSISTANT_SECRETS_FILE`."""
+    """Resolve `secrets.env` from explicit arg, `MESH_SECRETS_FILE`, or default path."""
     src = env if env is not None else os.environ
     raw = (
         secrets_path
         or str(src.get("MESH_SECRETS_FILE") or "").strip()
-        or str(src.get("ASSISTANT_SECRETS_FILE") or "").strip()
         or DEFAULT_SECRETS_FILE
     )
     return Path(raw)

@@ -14,7 +14,6 @@ import sys
 import time
 from typing import Any, Mapping
 from urllib.parse import parse_qs, urlsplit
-import urllib.request
 import uuid
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[2]
@@ -165,46 +164,6 @@ def format_callback_prompt(
         ]
     )
     return "\n".join(lines)
-
-
-def _post_discord_cc(
-    channel_id: str, content: str, secrets_path: str | Path | None = None
-) -> None:
-    """Best-effort optional Discord notification (disabled unless `MESH_ENABLE_DISCORD_CC=1`)."""
-    cid = str(channel_id or "").strip()
-    if not cid.isdigit() or len(cid) < 15 or len(cid) > 22:
-        log.warning("Refusing Discord cc for invalid channel_id: %r", channel_id)
-        return
-    cfg = load_secrets(secrets_path)
-    if str(cfg.get("MESH_ENABLE_DISCORD_CC") or "").strip().lower() not in ("1", "true", "yes"):
-        return
-    token = cfg.get("DISCORD_BOT_TOKEN", "").strip()
-    if not token:
-        return
-    allowed_raw = cfg.get("DISCORD_ALLOWED_CHANNELS", "").strip()
-    if allowed_raw:
-        allowed = {p.strip() for p in allowed_raw.split(",") if p.strip().isdigit()}
-        if allowed and cid not in allowed:
-            log.warning("Refusing Discord cc for non-allowlisted channel_id: %s", cid)
-            return
-
-    url = f"https://discord.com/api/v10/channels/{cid}/messages"
-    body = json.dumps({"content": content[:1900]}).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=body,
-        headers={
-            "Authorization": f"Bot {token}",
-            "Content-Type": "application/json",
-            "User-Agent": "DiscordBot (https://github.com/allenporter/assistant, 0.2)",
-        },
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=5.0) as resp:
-            resp.read()
-    except Exception as exc:
-        log.warning("Optional Discord cc failed for channel %s: %s", cid, exc)
 
 
 class MeshDaemon:
@@ -931,12 +890,6 @@ class MeshDaemon:
                 wakeup_error = str(exc)
                 log.warning("Failed to wake caller conversation %s: %s", caller_conv_id, exc)
                 await asyncio.to_thread(self.store.record_wakeup_error, task_id, wakeup_error)
-
-        cc_channel = str(existing.get("cc_discord_channel") or "").strip()
-        if cc_channel:
-            preview = sanitize_single_line(reply_text or error_text or status, max_len=240)
-            msg = f"**[Mesh `{sender_peer}` -> `{self.peer_name}`]** (`{status}`, task `{task_id[:8]}`): {preview}"
-            await asyncio.to_thread(_post_discord_cc, cc_channel, msg, self._secrets_path)
 
         resp_body: dict[str, Any] = {
             "task_id": task_id,
