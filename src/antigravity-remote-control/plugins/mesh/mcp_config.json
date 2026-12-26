@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "peers": {
+      "command": "python3",
+      "args": [
+        "-u",
+        "${PLUGIN_ROOT}/server/mesh_mcp.py"
+      ],
+      "env": {
+        "MESH_SECRETS_FILE": "/workspaces/.persistent/secrets.env",
+        "MESH_DB_PATH": "/workspaces/.persistent/mesh.db",
+        "MESH_PORT": "52432"
+      }
+    }
+  }
+}

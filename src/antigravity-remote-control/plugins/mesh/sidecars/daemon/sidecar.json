@@ -1,0 +1,31 @@
+{
+  "display_name": "AGY Mesh Daemon",
+  "description": "Authenticated inter-container peer mesh HTTP daemon for sibling ws-* Antigravity devcontainers (A2A Agent Card, agentapi dispatch, and reactive callbacks).",
+  "command": "python3",
+  "args": [
+    "-u",
+    "/home/vscode/.gemini/config/plugins/mesh/sidecars/daemon/daemon.py"
+  ],
+  "env": {
+    "AGY_UNATTENDED": "1",
+    "MESH_SECRETS_FILE": "/workspaces/.persistent/secrets.env",
+    "MESH_DB_PATH": "/workspaces/.persistent/mesh.db",
+    "MESH_PORT": "52432",
+    "MESH_BIND_HOST": "0.0.0.0"
+  },
+  "restart_policy": "always",
+  "agent_permissions": {
+    "allows_user_interactions": false,
+    "workspace_uris": [
+      "file:///workspaces"
+    ],
+    "access_grants": [
+      "read_file(/home/vscode/.gemini/antigravity/mcp)",
+      "read_file(/home/vscode/.gemini/config/plugins/mesh/skills)",
+      "read_file(/workspaces)",
+      "mcp(mesh_peers/peer_reply)",
+      "mcp(mesh_peers/peer_list)",
+      "mcp(mesh_peers/peer_status)"
+    ]
+  }
+}

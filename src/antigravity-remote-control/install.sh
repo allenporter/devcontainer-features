@@ -2,11 +2,11 @@
 set -e
 
 echo "======================================================="
-echo " Installing Antigravity Remote Control & Hub (v1.8.0)"
+echo " Installing Antigravity Remote Control & Hub (v1.9.0)"
 echo "  (Language Server + Native agy CLI + Self-Updater)"
 echo "======================================================="
 
-FEATURE_VERSION="1.8.0"
+FEATURE_VERSION="1.9.0"
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update && apt-get install -y --no-install-recommends \
@@ -345,6 +345,19 @@ if __name__ == "__main__":
 EOF
 chmod 755 /usr/local/bin/antigravity-host-bridge
 
+# 4b. Install canonical AGY Peer Mesh plugin
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ -d "${SCRIPT_DIR}/plugins/mesh" ]; then
+    echo "Installing AGY Peer Mesh plugin to /usr/local/share/antigravity/plugins/mesh..."
+    mkdir -p /usr/local/share/antigravity/plugins/mesh
+    cp -a "${SCRIPT_DIR}/plugins/mesh/." /usr/local/share/antigravity/plugins/mesh/
+    chmod -R a+rX /usr/local/share/antigravity/plugins/mesh
+    chmod 755 \
+      /usr/local/share/antigravity/plugins/mesh/server/mesh_mcp.py \
+      /usr/local/share/antigravity/plugins/mesh/sidecars/daemon/daemon.py \
+      /usr/local/share/antigravity/plugins/mesh/scripts/render_sidecar.py
+fi
+
 # 5. Create start-antigravity Launcher
 cat << 'EOF' > /usr/local/bin/start-antigravity
 #!/bin/bash
@@ -468,6 +481,32 @@ if [ -x "${HOST_BRIDGE_BIN}" ] && ! (fuser 52423/tcp >/dev/null 2>&1 || ss -tln 
     nohup "${HOST_BRIDGE_BIN}" >/tmp/antigravity-host-bridge.log 2>&1 &
 fi
 
+# Reconcile canonical AGY Peer Mesh plugin unless ~/.gemini/config/plugins/mesh is a dev symlink
+MESH_IMAGE_DIR="/usr/local/share/antigravity/plugins/mesh"
+MESH_RUNTIME_DIR="${HOME}/.gemini/config/plugins/mesh"
+if [ -d "${MESH_IMAGE_DIR}" ] && [ ! -L "${MESH_RUNTIME_DIR}" ]; then
+    mkdir -p "${MESH_RUNTIME_DIR}"
+    for item in plugin.json mcp_config.json README.md assets lib scripts server skills; do
+        if [ -e "${MESH_IMAGE_DIR}/${item}" ] && [ ! -L "${MESH_RUNTIME_DIR}/${item}" ]; then
+            rm -rf "${MESH_RUNTIME_DIR:?}/${item}"
+            cp -a "${MESH_IMAGE_DIR}/${item}" "${MESH_RUNTIME_DIR}/${item}"
+        fi
+    done
+    mkdir -p "${MESH_RUNTIME_DIR}/sidecars/daemon"
+    cp -af "${MESH_IMAGE_DIR}/sidecars/daemon/daemon.py" "${MESH_RUNTIME_DIR}/sidecars/daemon/daemon.py"
+    chmod 755 \
+      "${MESH_RUNTIME_DIR}/sidecars/daemon/daemon.py" \
+      "${MESH_RUNTIME_DIR}/server/mesh_mcp.py" \
+      "${MESH_RUNTIME_DIR}/scripts/render_sidecar.py"
+
+    # Idempotently render container-scoped sidecar.json (only writes when JSON changes,
+    # preserving Antigravity's one-time UI sidecar permission approval across pod restarts)
+    python3 "${MESH_RUNTIME_DIR}/scripts/render_sidecar.py" \
+        --plugin-dir "${MESH_RUNTIME_DIR}" \
+        --workspaces-root /workspaces \
+        --grants-file /workspaces/.persistent/mesh-grants.json >/dev/null 2>&1 || true
+fi
+
 # Graceful termination of old language_server to cleanly flush SQLite databases
 OLD_PIDS=$(pgrep -f "language_server.*--standalone" || true)
 if [ -n "$OLD_PIDS" ]; then
@@ -555,4 +594,4 @@ fi
 EOF
 chmod 755 /usr/local/bin/start-antigravity
 
-echo "Antigravity Remote Control & Hub Feature v1.8.0 installed successfully!"
+echo "Antigravity Remote Control & Hub Feature v1.9.0 installed successfully!"
