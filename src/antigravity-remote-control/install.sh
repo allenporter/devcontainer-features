@@ -2,11 +2,13 @@
 set -e
 
 echo "======================================================="
-echo " Installing Antigravity Remote Control & Hub (v1.9.0)"
+echo " Installing Antigravity Remote Control & Hub (v1.9.1)"
 echo "  (Language Server + Native agy CLI + Self-Updater)"
 echo "======================================================="
 
-FEATURE_VERSION="1.9.0"
+FEATURE_VERSION="1.9.1"
+# Capture feature directory BEFORE any `cd` calls (devcontainer CLI invokes `./install.sh`)
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update && apt-get install -y --no-install-recommends \
@@ -345,18 +347,19 @@ if __name__ == "__main__":
 EOF
 chmod 755 /usr/local/bin/antigravity-host-bridge
 
-# 4b. Install canonical AGY Peer Mesh plugin
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-if [ -d "${SCRIPT_DIR}/plugins/mesh" ]; then
-    echo "Installing AGY Peer Mesh plugin to /usr/local/share/antigravity/plugins/mesh..."
-    mkdir -p /usr/local/share/antigravity/plugins/mesh
-    cp -a "${SCRIPT_DIR}/plugins/mesh/." /usr/local/share/antigravity/plugins/mesh/
-    chmod -R a+rX /usr/local/share/antigravity/plugins/mesh
-    chmod 755 \
-      /usr/local/share/antigravity/plugins/mesh/server/mesh_mcp.py \
-      /usr/local/share/antigravity/plugins/mesh/sidecars/daemon/daemon.py \
-      /usr/local/share/antigravity/plugins/mesh/scripts/render_sidecar.py
+# 4b. Install canonical AGY Peer Mesh plugin (fail closed if missing)
+if [ ! -d "${SCRIPT_DIR}/plugins/mesh" ]; then
+    echo "Error: vendored AGY Peer Mesh plugin not found at ${SCRIPT_DIR}/plugins/mesh" >&2
+    exit 1
 fi
+echo "Installing AGY Peer Mesh plugin from ${SCRIPT_DIR}/plugins/mesh to /usr/local/share/antigravity/plugins/mesh..."
+mkdir -p /usr/local/share/antigravity/plugins/mesh
+cp -a "${SCRIPT_DIR}/plugins/mesh/." /usr/local/share/antigravity/plugins/mesh/
+chmod -R a+rX /usr/local/share/antigravity/plugins/mesh
+chmod 755 \
+  /usr/local/share/antigravity/plugins/mesh/server/mesh_mcp.py \
+  /usr/local/share/antigravity/plugins/mesh/sidecars/daemon/daemon.py \
+  /usr/local/share/antigravity/plugins/mesh/scripts/render_sidecar.py
 
 # 5. Create start-antigravity Launcher
 cat << 'EOF' > /usr/local/bin/start-antigravity
@@ -594,4 +597,4 @@ fi
 EOF
 chmod 755 /usr/local/bin/start-antigravity
 
-echo "Antigravity Remote Control & Hub Feature v1.9.0 installed successfully!"
+echo "Antigravity Remote Control & Hub Feature v1.9.1 installed successfully!"
