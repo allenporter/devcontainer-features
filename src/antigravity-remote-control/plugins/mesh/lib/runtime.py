@@ -62,6 +62,15 @@ def validate_model_name(raw: str, *, allowed_models: set[str] | None = None) -> 
     return val
 
 
+_CONVERSATION_ENVELOPE_KEYS = (
+    "response",
+    "newConversation",
+    "conversation",
+    "result",
+    "data",
+)
+
+
 def extract_conversation_id(stdout: str) -> str | None:
     """Extract a conversation UUID from `agentapi` JSON or plain-text stdout."""
     text = stdout.strip()
@@ -69,10 +78,8 @@ def extract_conversation_id(stdout: str) -> str | None:
         return None
     try:
         data = json.loads(text)
-        candidates = [data]
-        if isinstance(data, dict) and isinstance(data.get("response"), dict):
-            candidates.append(data["response"])
-        for obj in candidates:
+
+        def _search(obj: Any) -> str | None:
             if isinstance(obj, dict):
                 for key in ("conversationId", "conversation_id", "cascadeId"):
                     val = obj.get(key)
@@ -81,6 +88,27 @@ def extract_conversation_id(stdout: str) -> str | None:
                 raw_id = obj.get("id")
                 if isinstance(raw_id, str) and UUID_RE.fullmatch(raw_id.strip()):
                     return raw_id.strip()
+                for env_key in _CONVERSATION_ENVELOPE_KEYS:
+                    if env_key in obj and isinstance(obj[env_key], (dict, list)):
+                        found = _search(obj[env_key])
+                        if found:
+                            return found
+                for k, v in obj.items():
+                    if k not in _CONVERSATION_ENVELOPE_KEYS and isinstance(v, (dict, list)):
+                        found = _search(v)
+                        if found:
+                            return found
+            elif isinstance(obj, list):
+                for item in obj:
+                    if isinstance(item, (dict, list)):
+                        found = _search(item)
+                        if found:
+                            return found
+            return None
+
+        found_id = _search(data)
+        if found_id:
+            return found_id
     except json.JSONDecodeError:
         pass
 
@@ -255,27 +283,35 @@ def _evaluate_entries(
         if step_type in NON_BLOCKING_METADATA_TYPES:
             continue
 
-        # Fail fast if the turn errored or was cancelled
-        if step_status in TERMINAL_ERROR_STATUSES:
-            err_msg = str(entry.get("error") or entry.get("content") or step_status).strip()
+        # Only fail on terminal system/planner errors; GENERIC/tool errors are recoverable by the model
+        if step_type == "ERROR_MESSAGE":
+            err_msg = str(entry.get("error") or entry.get("content") or step_type).strip()
             return TurnOutcome(
                 status="failed",
                 step_index=step_idx,
-                error=f"Remote turn ended with status {step_status}: {err_msg[:300]}",
+                error=f"Remote turn ended with ERROR_MESSAGE: {err_msg[:300]}",
             )
 
-        if step_type == "PLANNER_RESPONSE" and step_status == "DONE" and not entry.get("tool_calls"):
-            content = str(entry.get("content") or "").strip()
-            if not content:
-                return None
-            truncated = entry.get("truncated_fields") or []
-            if isinstance(truncated, list) and "content" in truncated:
-                full_content = _read_full_step_content(full_path, step_idx)
-                if full_content:
-                    content = full_content
-            return TurnOutcome(status="completed", step_index=step_idx, content=content)
+        if step_type == "PLANNER_RESPONSE":
+            if step_status in TERMINAL_ERROR_STATUSES:
+                err_msg = str(entry.get("error") or entry.get("content") or step_status).strip()
+                return TurnOutcome(
+                    status="failed",
+                    step_index=step_idx,
+                    error=f"Remote turn ended with status {step_status}: {err_msg[:300]}",
+                )
+            if step_status == "DONE" and not entry.get("tool_calls"):
+                content = str(entry.get("content") or "").strip()
+                if not content:
+                    return None
+                truncated = entry.get("truncated_fields") or []
+                if isinstance(truncated, list) and "content" in truncated:
+                    full_content = _read_full_step_content(full_path, step_idx)
+                    if full_content:
+                        content = full_content
+                return TurnOutcome(status="completed", step_index=step_idx, content=content)
 
-        # Any other recent step (USER_INPUT, tool call, in-progress step) means turn is still active
+        # Any other recent step (USER_INPUT, GENERIC tool output/error, in-progress step) means turn is still active
         return None
 
     return None
@@ -363,6 +399,7 @@ async def wait_for_transcript_completion(
     timeout_s: float = 1800.0,
     poll_interval_s: float = 0.5,
     settle_s: float = 0.35,
+    error_settle_s: float | None = None,
     brain_dir: str | Path | None = None,
     stop_event: asyncio.Event | None = None,
 ) -> TurnOutcome | None:
@@ -371,6 +408,9 @@ async def wait_for_transcript_completion(
         conversation_id, after_step_index=after_step_index, brain_dir=brain_dir
     )
     deadline = time.monotonic() + timeout_s
+    effective_error_settle_s = (
+        error_settle_s if error_settle_s is not None else max(settle_s, 2.0)
+    )
     seen_outcome: TurnOutcome | None = None
     seen_at: float = 0.0
 
@@ -379,10 +419,11 @@ async def wait_for_transcript_completion(
             return None
         outcome = await asyncio.to_thread(reader.poll)
         if outcome is not None:
-            if outcome.status == "failed":
-                return outcome
+            required_settle = (
+                effective_error_settle_s if outcome.status == "failed" else settle_s
+            )
             if seen_outcome == outcome:
-                if time.monotonic() - seen_at >= settle_s:
+                if time.monotonic() - seen_at >= required_settle:
                     return outcome
             else:
                 seen_outcome = outcome
