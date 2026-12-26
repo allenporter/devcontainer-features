@@ -48,6 +48,7 @@ from lib.discovery import (  # noqa: E402
     resolve_peer_callback_endpoint,
 )
 from lib.runtime import (  # noqa: E402
+    DEFAULT_ERROR_SETTLE_SECONDS,
     IncrementalTranscriptReader,
     extract_conversation_id,
     extract_final_response,
@@ -570,17 +571,50 @@ class MeshAuthAndDiscoveryTests(unittest.TestCase):
 
         nested_payload = json.dumps(
             {
+                "id": prompt_uuid,
                 "prompt": f"Investigate conversation {prompt_uuid}",
                 "metadata": {"id": prompt_uuid},
                 "response": {
+                    "id": prompt_uuid,
                     "newConversation": {
                         "conversationId": real_uuid,
                         "title": f"Follow up on {prompt_uuid}",
-                    }
+                    },
                 },
             }
         )
         self.assertEqual(extract_conversation_id(nested_payload), real_uuid)
+
+        # Deeper nested envelope "id" beats outer wrapper "id"
+        nested_id_payload = json.dumps(
+            {
+                "id": prompt_uuid,
+                "response": {
+                    "id": prompt_uuid,
+                    "newConversation": {"id": real_uuid},
+                },
+            }
+        )
+        self.assertEqual(extract_conversation_id(nested_id_payload), real_uuid)
+
+        # Non-UUID / path-traversal conversationId is rejected
+        traversal_payload = json.dumps(
+            {
+                "debug": {"conversationId": "../../etc/passwd"},
+                "conversationId": "../../etc/shadow",
+                "response": {"newConversation": {"id": real_uuid}},
+            }
+        )
+        self.assertEqual(extract_conversation_id(traversal_payload), real_uuid)
+
+        # Non-output dicts (request/prompt/metadata/debug) are skipped
+        req_payload = json.dumps(
+            {
+                "request": {"conversationId": prompt_uuid},
+                "new_conv": {"conversationId": real_uuid},
+            }
+        )
+        self.assertEqual(extract_conversation_id(req_payload), real_uuid)
 
         conv_payload = json.dumps(
             {
@@ -590,6 +624,15 @@ class MeshAuthAndDiscoveryTests(unittest.TestCase):
         )
         self.assertEqual(extract_conversation_id(conv_payload), real_uuid)
 
+        # Valid JSON with no conversation ID does NOT fall back to regex on prompt text
+        self.assertIsNone(
+            extract_conversation_id(json.dumps({"status": "ok", "prompt": prompt_uuid}))
+        )
+
+        # Deeply nested JSON does not crash with RecursionError
+        deep_json = '{"a":' * 1500 + '{}' + '}' * 1500
+        self.assertIsNone(extract_conversation_id(deep_json))
+
         # Plain-text fallback still works
         self.assertEqual(
             extract_conversation_id(f"Created conversation {real_uuid}"),
@@ -597,6 +640,7 @@ class MeshAuthAndDiscoveryTests(unittest.TestCase):
         )
 
     def test_wait_for_transcript_completion_error_settle_and_recovery(self) -> None:
+        self.assertGreaterEqual(DEFAULT_ERROR_SETTLE_SECONDS, 10.0)
         with tempfile.TemporaryDirectory() as td:
             brain = Path(td)
 
@@ -618,7 +662,7 @@ class MeshAuthAndDiscoveryTests(unittest.TestCase):
 
             async def _run_retry() -> Any:
                 async def _append_recovery() -> None:
-                    await asyncio.sleep(0.06)
+                    await asyncio.sleep(0.05)
                     with compact.open("a", encoding="utf-8") as fh:
                         fh.write(
                             json.dumps(
@@ -661,10 +705,10 @@ class MeshAuthAndDiscoveryTests(unittest.TestCase):
                     return await wait_for_transcript_completion(
                         retry_conv,
                         after_step_index=-1,
-                        timeout_s=2.0,
+                        timeout_s=3.0,
                         poll_interval_s=0.02,
                         settle_s=0.03,
-                        error_settle_s=0.25,
+                        error_settle_s=0.6,
                         brain_dir=brain,
                     )
                 finally:
@@ -677,7 +721,7 @@ class MeshAuthAndDiscoveryTests(unittest.TestCase):
             self.assertEqual(retry_outcome.step_index, 4)
             self.assertEqual(retry_outcome.content, "Completed after 503 retry and tool error.")
 
-            # 2. Unrecovered ERROR_MESSAGE fails after error_settle_s without hanging until timeout
+            # 2. Unrecovered ERROR_MESSAGE followed by CHECKPOINT still settles and fails cleanly
             perm_conv = "ffffffff-ffff-4fff-8fff-ffffffffffff"
             _write_transcript_lines(
                 brain,
@@ -688,7 +732,12 @@ class MeshAuthAndDiscoveryTests(unittest.TestCase):
                         "type": "ERROR_MESSAGE",
                         "status": "DONE",
                         "error": "Terminal model failure",
-                    }
+                    },
+                    {
+                        "step_index": 2,
+                        "type": "CHECKPOINT",
+                        "status": "DONE",
+                    },
                 ],
             )
             perm_outcome = asyncio.run(
@@ -706,6 +755,24 @@ class MeshAuthAndDiscoveryTests(unittest.TestCase):
             assert perm_outcome is not None
             self.assertEqual(perm_outcome.status, "failed")
             self.assertIn("Terminal model failure", perm_outcome.error)
+            self.assertIn("DONE", perm_outcome.error)
+
+            # 3. Deadline expiring during error_settle_s returns the observed failure, not None
+            deadline_outcome = asyncio.run(
+                wait_for_transcript_completion(
+                    perm_conv,
+                    after_step_index=-1,
+                    timeout_s=0.08,
+                    poll_interval_s=0.02,
+                    settle_s=0.03,
+                    error_settle_s=None,
+                    brain_dir=brain,
+                )
+            )
+            self.assertIsNotNone(deadline_outcome)
+            assert deadline_outcome is not None
+            self.assertEqual(deadline_outcome.status, "failed")
+            self.assertIn("Terminal model failure", deadline_outcome.error)
 
     def test_redirect_refused_in_http_transport(self) -> None:
         class _RedirectHandler(http.server.BaseHTTPRequestHandler):

@@ -69,6 +69,12 @@ _CONVERSATION_ENVELOPE_KEYS = (
     "result",
     "data",
 )
+_CONVERSATION_ID_KEYS = ("conversationId", "conversation_id", "cascadeId")
+_NON_OUTPUT_KEYS = frozenset(
+    {"request", "prompt", "input", "error", "metadata", "parent", "debug", "args", "params"}
+)
+_MAX_EXTRACT_NODES = 256
+DEFAULT_ERROR_SETTLE_SECONDS = 10.0
 
 
 def extract_conversation_id(stdout: str) -> str | None:
@@ -78,42 +84,69 @@ def extract_conversation_id(stdout: str) -> str | None:
         return None
     try:
         data = json.loads(text)
-
-        def _search(obj: Any) -> str | None:
-            if isinstance(obj, dict):
-                for key in ("conversationId", "conversation_id", "cascadeId"):
-                    val = obj.get(key)
-                    if isinstance(val, str) and val.strip():
-                        return val.strip()
-                raw_id = obj.get("id")
-                if isinstance(raw_id, str) and UUID_RE.fullmatch(raw_id.strip()):
-                    return raw_id.strip()
-                for env_key in _CONVERSATION_ENVELOPE_KEYS:
-                    if env_key in obj and isinstance(obj[env_key], (dict, list)):
-                        found = _search(obj[env_key])
-                        if found:
-                            return found
-                for k, v in obj.items():
-                    if k not in _CONVERSATION_ENVELOPE_KEYS and isinstance(v, (dict, list)):
-                        found = _search(v)
-                        if found:
-                            return found
-            elif isinstance(obj, list):
-                for item in obj:
-                    if isinstance(item, (dict, list)):
-                        found = _search(item)
-                        if found:
-                            return found
-            return None
-
-        found_id = _search(data)
-        if found_id:
-            return found_id
     except json.JSONDecodeError:
-        pass
+        match = UUID_RE.search(text)
+        return match.group(0) if match else None
+    except RecursionError:
+        return None
 
-    match = UUID_RE.search(text)
-    return match.group(0) if match else None
+    # Iteratively collect candidate dicts, prioritizing known output envelope keys
+    # and skipping non-output keys (e.g., request/prompt/metadata/debug) to avoid
+    # matching unrelated UUIDs or hitting RecursionError on deeply nested JSON.
+    stack: list[tuple[Any, bool]] = [(data, True)]
+    envelope_candidates: list[dict[str, Any]] = []
+    other_candidates: list[dict[str, Any]] = []
+    seen_nodes = 0
+
+    while stack and seen_nodes < _MAX_EXTRACT_NODES:
+        obj, in_env = stack.pop()
+        seen_nodes += 1
+        if isinstance(obj, dict):
+            if in_env:
+                envelope_candidates.append(obj)
+            else:
+                other_candidates.append(obj)
+            for k, v in obj.items():
+                if (
+                    k not in _CONVERSATION_ENVELOPE_KEYS
+                    and k.lower() not in _NON_OUTPUT_KEYS
+                    and isinstance(v, (dict, list))
+                ):
+                    stack.append((v, False))
+            for env_key in reversed(_CONVERSATION_ENVELOPE_KEYS):
+                if env_key in obj and isinstance(obj[env_key], (dict, list)):
+                    stack.append((obj[env_key], True))
+        elif isinstance(obj, list):
+            for item in reversed(obj):
+                if isinstance(item, (dict, list)):
+                    stack.append((item, in_env))
+
+    # Pass 1: explicit conversation ID keys (strict UUID validation)
+    for obj in (*envelope_candidates, *other_candidates):
+        for key in _CONVERSATION_ID_KEYS:
+            val = obj.get(key)
+            if isinstance(val, str):
+                stripped = val.strip()
+                if UUID_RE.fullmatch(stripped):
+                    return stripped
+
+    # Pass 2: UUID-shaped "id" field (prefer deeper nested envelope objects over root)
+    for obj in reversed(envelope_candidates):
+        raw_id = obj.get("id")
+        if isinstance(raw_id, str):
+            stripped = raw_id.strip()
+            if UUID_RE.fullmatch(stripped):
+                return stripped
+    for obj in reversed(other_candidates):
+        raw_id = obj.get("id")
+        if isinstance(raw_id, str):
+            stripped = raw_id.strip()
+            if UUID_RE.fullmatch(stripped):
+                return stripped
+
+    # Valid JSON without a recognized conversation UUID must not fall back to regex
+    # scanning arbitrary prompt/metadata strings.
+    return None
 
 
 class AgentApiRunner:
@@ -289,7 +322,7 @@ def _evaluate_entries(
             return TurnOutcome(
                 status="failed",
                 step_index=step_idx,
-                error=f"Remote turn ended with ERROR_MESSAGE: {err_msg[:300]}",
+                error=f"Remote turn ended with ERROR_MESSAGE ({step_status or 'UNKNOWN'}): {err_msg[:300]}",
             )
 
         if step_type == "PLANNER_RESPONSE":
@@ -408,8 +441,12 @@ async def wait_for_transcript_completion(
         conversation_id, after_step_index=after_step_index, brain_dir=brain_dir
     )
     deadline = time.monotonic() + timeout_s
-    effective_error_settle_s = (
-        error_settle_s if error_settle_s is not None else max(settle_s, 2.0)
+    effective_settle_s = max(0.0, settle_s)
+    effective_error_settle_s = max(
+        0.0,
+        error_settle_s
+        if error_settle_s is not None
+        else max(effective_settle_s, DEFAULT_ERROR_SETTLE_SECONDS),
     )
     seen_outcome: TurnOutcome | None = None
     seen_at: float = 0.0
@@ -420,7 +457,9 @@ async def wait_for_transcript_completion(
         outcome = await asyncio.to_thread(reader.poll)
         if outcome is not None:
             required_settle = (
-                effective_error_settle_s if outcome.status == "failed" else settle_s
+                effective_error_settle_s
+                if outcome.status == "failed"
+                else effective_settle_s
             )
             if seen_outcome == outcome:
                 if time.monotonic() - seen_at >= required_settle:
@@ -440,5 +479,12 @@ async def wait_for_transcript_completion(
                 pass
         else:
             await asyncio.sleep(sleep_for)
+
+    if (
+        (stop_event is None or not stop_event.is_set())
+        and seen_outcome is not None
+        and seen_outcome.status == "failed"
+    ):
+        return seen_outcome
 
     return None
