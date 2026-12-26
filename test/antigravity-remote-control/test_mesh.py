@@ -669,6 +669,7 @@ class MeshLoopbackEndToEndTests(unittest.TestCase):
             # Wire mutual peer registries now that ephemeral ports are known
             daemon_a._env = {
                 "MESH_PEER_NAME": "ws-personal",
+                "MESH_PEER_PREFIX": "ws-",
                 "MESH_AUTH_MODE": "hmac",
                 "MESH_PORT": str(port_a),
                 "MESH_SELF_URL": f"http://127.0.0.1:{port_a}",

@@ -1,4 +1,4 @@
-"""Zero-config Kubernetes `WS_*` peer discovery, SSRF-safe callback resolution, and A2A Agent Card."""
+"""Zero-config Kubernetes `agy-mesh` peer discovery, SSRF-safe callback resolution, and A2A Agent Card."""
 
 from __future__ import annotations
 
@@ -53,7 +53,7 @@ def normalize_peer_name(raw: str) -> str:
 
 
 def detect_self_peer_name(env: Mapping[str, str] | None = None) -> str:
-    """Detect this devcontainer's canonical peer name (e.g. `ws-app`)."""
+    """Detect this devcontainer's canonical peer name (e.g. `app`)."""
     src = env if env is not None else os.environ
     explicit = str(src.get("MESH_PEER_NAME") or "").strip()
     if explicit:
@@ -254,7 +254,7 @@ def resolve_peer_callback_endpoint(
     """Resolve an SSRF-safe `/tasks/callback` URL strictly from local peer discovery.
 
     Never trusts arbitrary caller-supplied callback URLs; returns `None` if `peer_name`
-    is not present in locally discovered `WS_*` services or local `MESH_PEERS` overrides.
+    is not present in locally discovered Kubernetes services or local `MESH_PEERS` overrides.
     """
     norm = normalize_peer_name(peer_name)
     peers = discover_peers(
