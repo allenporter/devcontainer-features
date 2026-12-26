@@ -18,7 +18,7 @@ This document captures the security assumptions, trust boundaries, and accepted 
 
 1. **External / LAN → Cluster (Hard Boundary)**
    - Port `52432` **must never** be exposed on a `type: LoadBalancer` Service.
-   - Cluster routing uses dedicated `ClusterIP` Services (`ws-<name>-mesh.<namespace>.svc.cluster.local:52432`).
+   - Cluster routing uses dedicated `ClusterIP` Services (`<name>-mesh.<namespace>.svc.cluster.local:52432`).
 
 2. **Untrusted Content → Agent (Primary Realistic Attack Path)**
    - Agents ingest PRs/issues, web pages, emails, and third-party repos.
@@ -27,8 +27,8 @@ This document captures the security assumptions, trust boundaries, and accepted 
      - Omit `parent_task_id` to reset hop budgets and amplify loops.
      - Inject malicious instructions back into a caller via completion callbacks (reverse prompt injection).
 
-3. **Pod-to-Pod (`ws-*` → `ws-*`)**
-   - In Kubernetes, identity uses kubelet-projected ServiceAccount JWTs (`audience: agy-mesh`, 1h TTL) validated via `TokenReview`, restricted to `^sa-[a-z0-9-]+$` inside `MESH_ALLOWED_NAMESPACE`.
+3. **Pod-to-Pod (peer → peer)**
+   - In Kubernetes, identity uses kubelet-projected ServiceAccount JWTs (`audience: agy-mesh`, 1h TTL) validated via `TokenReview`, restricted by `MESH_SA_PREFIX` (default `sa-`) / `MESH_PEER_PREFIX` (default empty) inside `MESH_ALLOWED_NAMESPACE`.
    - Use `MESH_ALLOWED_PEERS` (comma-separated allowlist) to enforce a least-privilege topology (e.g., hub-and-spoke so worker pods and admin pods accept inbound traffic only from designated orchestrators).
    - Inbound delegations are further bounded by each pod's local `sidecars/daemon/sidecar.json` Sentinel permissions (strictly read-only by default, one-time UI approval).
 
@@ -42,7 +42,7 @@ This document captures the security assumptions, trust boundaries, and accepted 
 ## 3. Built-In Defensive Controls
 
 - **Auth & Identity**:
-  - `k8s_token` mode: `TokenReview` verification, strict `^sa-[a-z0-9-]+$` mapping (no `default`, `ws-*`, or `sa-ws-*` collisions), `audience: agy-mesh`, `X-Mesh-Peer` spoof rejection, JWT shape/`exp` pre-check, bounded positive (max 60s, capped at `exp`) & negative (10s) caches, and outbound `TokenReview` rate limiting.
+  - `k8s_token` mode: `TokenReview` verification, strict `MESH_SA_PREFIX` / `MESH_PEER_PREFIX` mapping (rejects `default` and colliding prefixes), `audience: agy-mesh`, `X-Mesh-Peer` spoof rejection, JWT shape/`exp` pre-check, bounded positive (max 60s, capped at `exp`) & negative (10s) caches, and outbound `TokenReview` rate limiting.
   - `hmac` mode (local dev / non-K8s fallback): HMAC-SHA256 bound to `peer + timestamp + nonce + method + path[?query] + sha256(body)`, 300s skew check, bounded nonce replay cache.
 - **Authorization & Blast-Radius Limits**:
   - Optional `MESH_ALLOWED_PEERS` allowlist per receiver.

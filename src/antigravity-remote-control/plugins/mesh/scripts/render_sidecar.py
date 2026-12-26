@@ -142,7 +142,7 @@ def build_sidecar_config(
     return {
         "display_name": "AGY Mesh Daemon",
         "description": (
-            "Authenticated inter-container peer mesh HTTP daemon for sibling ws-* Antigravity "
+            "Authenticated inter-container peer mesh HTTP daemon for sibling Antigravity "
             "devcontainers (A2A Agent Card, agentapi dispatch, and reactive callbacks)."
         ),
         "command": "python3",

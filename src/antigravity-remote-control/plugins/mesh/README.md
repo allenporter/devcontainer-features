@@ -1,6 +1,6 @@
 # AGY Peer Mesh Plugin (`plugins/mesh`)
 
-Self-contained, zero-dependency Antigravity plugin enabling authenticated agent-to-agent (A2A-lite) discovery and task delegation across sibling `ws-*` Kubernetes devcontainers (`ClusterIP` Services on port `52432`).
+Self-contained, zero-dependency Antigravity plugin enabling authenticated agent-to-agent (A2A-lite) discovery and task delegation across sibling Kubernetes devcontainers (`ClusterIP` Services exposing the `agy-mesh` port `52432`).
 
 ## Architecture
 
@@ -18,10 +18,10 @@ Self-contained, zero-dependency Antigravity plugin enabling authenticated agent-
 ```
 
 ### Security & Reliability Properties
-- **Per-Pod Identity (`k8s_token` mode)**: Auto-enabled when `/var/run/secrets/agy-mesh/token` (or `MESH_K8S_TOKEN_FILE`) is mounted. Validates kubelet-projected ServiceAccount JWTs (`audience: agy-mesh`) against the Kubernetes `TokenReview` API, enforces strict `^sa-[a-z0-9-]+$` naming inside `MESH_ALLOWED_NAMESPACE`, rejects spoofed `X-Mesh-Peer` headers, and caches verified tokens with JWT `exp` capping and negative caching.
+- **Per-Pod Identity (`k8s_token` mode)**: Auto-enabled when `/var/run/secrets/agy-mesh/token` (or `MESH_K8S_TOKEN_FILE`) is mounted. Validates kubelet-projected ServiceAccount JWTs (`audience: agy-mesh`) against the Kubernetes `TokenReview` API, enforces configurable `MESH_SA_PREFIX` / `MESH_PEER_PREFIX` naming inside `MESH_ALLOWED_NAMESPACE`, rejects spoofed `X-Mesh-Peer` headers, and caches verified tokens with JWT `exp` capping and negative caching.
 - **HMAC-SHA256 Fallback (`hmac` mode)**: Used in local/non-Kubernetes environments. Signs `peer + timestamp + nonce + method + path[?query] + sha256(body)` with a 300s replay cache and refuses HTTP 3xx redirects.
 - **Authorization & Loop Guards**: Optional `MESH_ALLOWED_PEERS` allowlist per receiver, atomic inbound concurrency admission (`MESH_MAX_CONCURRENT_INBOUND`, default `4`) covering both new tasks and `follow_up=true`, automatic hop-budget inheritance by `caller_conversation_id`, receiver-side `MESH_MAX_HOPS` cap, and 32 KiB callback truncation inside nonce-delimited envelopes.
-- **SSRF-Safe Callbacks**: Target daemons ignore caller-supplied callback URLs and dial only locally discovered `WS_*` services (`ws-*-mesh` ClusterIP preferred). Static `MESH_PEERS` / `mesh_peers.json` overrides are disabled in `k8s_token` mode unless `MESH_ALLOW_STATIC_PEERS=1`.
+- **SSRF-Safe Callbacks**: Target daemons ignore caller-supplied callback URLs and dial only locally discovered Kubernetes services exposing `agy-mesh` (`<name>-mesh` ClusterIP preferred). Static `MESH_PEERS` / `mesh_peers.json` overrides are disabled in `k8s_token` mode unless `MESH_ALLOW_STATIC_PEERS=1`.
 
 ### Components (Zero External Dependencies)
 - `lib/`: Standalone Python 3 stdlib library (`auth.py`, `discovery.py`, `store.py`, `runtime.py`, `transport.py`).

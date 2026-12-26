@@ -1,6 +1,6 @@
 {
   "display_name": "AGY Mesh Daemon",
-  "description": "Authenticated inter-container peer mesh HTTP daemon for sibling ws-* Antigravity devcontainers (A2A Agent Card, agentapi dispatch, and reactive callbacks).",
+  "description": "Authenticated inter-container peer mesh HTTP daemon for sibling Antigravity devcontainers (A2A Agent Card, agentapi dispatch, and reactive callbacks).",
   "command": "python3",
   "args": [
     "-u",

@@ -1,7 +1,7 @@
 ---
 name: mesh
 description: >-
-  Discover, query, and delegate goals to sibling Antigravity devcontainers (`ws-*`) over the
+  Discover, query, and delegate goals to sibling Antigravity devcontainers over the
   authenticated agy-mesh sidecar using the mesh_peers MCP server (peer_list, peer_delegate,
   peer_send, peer_status, peer_reply).
 ---
@@ -11,7 +11,7 @@ description: >-
 Use the **`mesh_peers`** MCP server whenever a task needs another devcontainer's workspace, repositories, virtualenvs, or hardware instead of trying to access it over SSH or remote shell.
 
 ## 1. Discovering Sibling Containers
-- Call `peer_list()` first to inspect all sibling `ws-*` containers discovered from `WS_*_SERVICE_HOST` (preferring dedicated `ws-*-mesh` ClusterIP Services).
+- Call `peer_list()` first to inspect all sibling containers discovered from Kubernetes services exposing the `agy-mesh` port (`*_SERVICE_PORT_AGY_MESH`, preferring dedicated `<name>-mesh` ClusterIP Services).
 - `peer_list()` probes `/.well-known/agent.json` in parallel at **$0 LLM cost** and reports each peer's `online` status, `workspaces`, `skills`, and `active_tasks`.
 - If a peer shows `online: false`, check whether `plugins/mesh` is installed there, port `52432` (`agy-mesh`) is exposed on its `ClusterIP` Service, and your peer name is included in the target's `MESH_ALLOWED_PEERS`.
 
