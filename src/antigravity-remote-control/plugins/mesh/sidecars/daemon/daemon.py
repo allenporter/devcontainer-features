@@ -24,7 +24,11 @@ from lib.auth import (  # noqa: E402
     ALLOWED_NAMESPACE_ENV_KEY,
     DEFAULT_ALLOWED_NAMESPACE,
     DEFAULT_K8S_AUDIENCE,
+    DEFAULT_PEER_PREFIX,
+    DEFAULT_SA_PREFIX,
     K8S_AUDIENCE_ENV_KEY,
+    PEER_PREFIX_ENV_KEY,
+    SA_PREFIX_ENV_KEY,
     NonceReplayCache,
     SECRET_ENV_KEY,
     SECRET_FILE_ENV_KEY,
@@ -225,6 +229,12 @@ class MeshDaemon:
         self._k8s_audience = str(cfg_src.get(K8S_AUDIENCE_ENV_KEY) or DEFAULT_K8S_AUDIENCE).strip()
         self._allowed_namespace = str(
             cfg_src.get(ALLOWED_NAMESPACE_ENV_KEY) or DEFAULT_ALLOWED_NAMESPACE
+        ).strip()
+        self._sa_prefix = str(
+            cfg_src.get(SA_PREFIX_ENV_KEY) if SA_PREFIX_ENV_KEY in cfg_src else DEFAULT_SA_PREFIX
+        ).strip()
+        self._peer_prefix = str(
+            cfg_src.get(PEER_PREFIX_ENV_KEY) if PEER_PREFIX_ENV_KEY in cfg_src else DEFAULT_PEER_PREFIX
         ).strip()
         raw_peers = str(cfg_src.get("MESH_ALLOWED_PEERS") or "").strip()
         self.allowed_peers: set[str] | None = (
@@ -992,6 +1002,8 @@ class MeshDaemon:
                         headers,
                         expected_audience=self._k8s_audience,
                         allowed_namespace=self._allowed_namespace,
+                        sa_prefix=self._sa_prefix,
+                        peer_prefix=self._peer_prefix,
                         token_cache=self._token_cache,
                         tokenreview_fn=self._tokenreview_fn,
                         env=self._env,

@@ -1,4 +1,4 @@
-"""Zero-config Kubernetes `WS_*` peer discovery, SSRF-safe callback resolution, and A2A Agent Card."""
+"""Zero-config Kubernetes `agy-mesh` peer discovery, SSRF-safe callback resolution, and A2A Agent Card."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ DEFAULT_PEERS_FILE = "/workspaces/.persistent/mesh_peers.json"
 
 _K8S_DEPLOY_SUFFIX_RE = re.compile(r"-[a-f0-9]{8,10}-[a-z0-9]{5}$")
 _K8S_STATEFUL_SUFFIX_RE = re.compile(r"-\d+$")
-_WS_HOST_KEY_RE = re.compile(r"^(WS_[A-Z0-9_]+)_SERVICE_HOST$")
+_MESH_PORT_KEY_RE = re.compile(r"^([A-Z0-9_]+)_SERVICE_PORT_(?:AGY_MESH|MESH)$")
 _PEER_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 
 
@@ -53,7 +53,7 @@ def normalize_peer_name(raw: str) -> str:
 
 
 def detect_self_peer_name(env: Mapping[str, str] | None = None) -> str:
-    """Detect this devcontainer's canonical peer name (e.g. `ws-app`)."""
+    """Detect this devcontainer's canonical peer name (e.g. `app`)."""
     src = env if env is not None else os.environ
     explicit = str(src.get("MESH_PEER_NAME") or "").strip()
     if explicit:
@@ -184,7 +184,7 @@ def discover_peers(
     peers_file: Path | None = None,
     resolv_conf_path: Path | None = None,
 ) -> list[PeerEndpoint]:
-    """Discover sibling `ws-*` peers from K8s `WS_*_SERVICE_HOST` env vars + static overrides."""
+    """Discover sibling peers from K8s `*_SERVICE_PORT_AGY_MESH` env vars + static overrides."""
     src = env if env is not None else os.environ
     self_name = detect_self_peer_name(src)
     port_default = default_port or int(str(src.get("MESH_PORT") or DEFAULT_MESH_PORT))
@@ -197,34 +197,25 @@ def discover_peers(
 
     peers: dict[str, PeerEndpoint] = {}
 
-    for key, ip_val in sorted(src.items()):
-        match = _WS_HOST_KEY_RE.match(key)
+    for key, raw_port in sorted(src.items()):
+        match = _MESH_PORT_KEY_RE.match(key)
         if not match:
             continue
         prefix = match.group(1)
-        svc_name = normalize_peer_name(prefix)
-        ip = str(ip_val or "").strip()
-        if not svc_name or not ip:
+        ip = str(src.get(f"{prefix}_SERVICE_HOST") or "").strip()
+        if not ip:
             continue
-        # Dedicated ClusterIP mesh services (`ws-<name>-mesh`) map to canonical peer `ws-<name>`
+        svc_name = normalize_peer_name(prefix)
+        if not svc_name:
+            continue
+        # Dedicated ClusterIP mesh services (`<name>-mesh`) map to canonical peer `<name>`
         # while routing DNS traffic strictly to the ClusterIP service hostname.
         name = svc_name[:-5] if svc_name.endswith("-mesh") else svc_name
-
-        port_candidates = (
-            f"{prefix}_SERVICE_PORT_AGY_MESH",
-            f"{prefix}_SERVICE_PORT_MESH",
-            f"{prefix}_PORT_{port_default}_TCP_PORT",
-        )
-        port = port_default
-        for cand in port_candidates:
-            raw_p = str(src.get(cand) or "").strip()
-            if raw_p.isdigit():
-                port = int(raw_p)
-                break
+        port = int(raw_port) if str(raw_port or "").strip().isdigit() else port_default
 
         host = ip if use_cluster_ip else f"{svc_name}.{dns_suffix}"
         netloc_host = f"[{host}]" if ":" in host else host
-        # Prefer `-mesh` ClusterIP service over any generic LoadBalancer service entry
+        # Prefer `-mesh` ClusterIP service over any generic service entry
         if name in peers and not svc_name.endswith("-mesh"):
             continue
         peers[name] = PeerEndpoint(
@@ -263,7 +254,7 @@ def resolve_peer_callback_endpoint(
     """Resolve an SSRF-safe `/tasks/callback` URL strictly from local peer discovery.
 
     Never trusts arbitrary caller-supplied callback URLs; returns `None` if `peer_name`
-    is not present in locally discovered `WS_*` services or local `MESH_PEERS` overrides.
+    is not present in locally discovered Kubernetes services or local `MESH_PEERS` overrides.
     """
     norm = normalize_peer_name(peer_name)
     peers = discover_peers(

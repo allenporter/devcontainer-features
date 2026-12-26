@@ -26,18 +26,22 @@ AUTH_MODE_ENV_KEY = "MESH_AUTH_MODE"
 K8S_TOKEN_FILE_ENV_KEY = "MESH_K8S_TOKEN_FILE"
 K8S_AUDIENCE_ENV_KEY = "MESH_K8S_AUDIENCE"
 ALLOWED_NAMESPACE_ENV_KEY = "MESH_ALLOWED_NAMESPACE"
+SA_PREFIX_ENV_KEY = "MESH_SA_PREFIX"
+PEER_PREFIX_ENV_KEY = "MESH_PEER_PREFIX"
 DEFAULT_K8S_TOKEN_FILE = "/var/run/secrets/agy-mesh/token"
 DEFAULT_K8S_AUDIENCE = "agy-mesh"
 DEFAULT_K8S_CA_FILE = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
 DEFAULT_K8S_SA_TOKEN_FILE = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 DEFAULT_ALLOWED_NAMESPACE = "devcontainers"
+DEFAULT_SA_PREFIX = "sa-"
+DEFAULT_PEER_PREFIX = ""
 MAX_TIMESTAMP_SKEW_SECONDS = 300
 DEFAULT_MAX_NONCES = 4096
 DEFAULT_TOKEN_CACHE_TTL_S = 60.0
 DEFAULT_TOKEN_NEGATIVE_TTL_S = 10.0
 DEFAULT_TOKEN_CACHE_MAX_ENTRIES = 256
 DEFAULT_TOKENREVIEW_MAX_PER_S = 10.0
-_SA_PEER_RE = re.compile(r"^sa-([a-z0-9][a-z0-9-]{0,59})$")
+_SA_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,59}$")
 _JWT_SEG_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
@@ -369,10 +373,12 @@ def service_account_to_peer_name(
     username: str,
     *,
     allowed_namespace: str = DEFAULT_ALLOWED_NAMESPACE,
+    sa_prefix: str = DEFAULT_SA_PREFIX,
+    peer_prefix: str = DEFAULT_PEER_PREFIX,
 ) -> str | None:
-    """Map `system:serviceaccount:<ns>:sa-<name>` strictly within `allowed_namespace` to `ws-<name>`.
+    """Map `system:serviceaccount:<ns>:<sa_prefix><name>` to `<peer_prefix><name>`.
 
-    Rejects `default`, controller SAs, `ws-*`, and `sa-ws-*` to prevent identity collisions.
+    Strict prefix check prevents `default`, controller SAs, or colliding prefixes from gaining identity.
     """
     parts = str(username or "").strip().split(":")
     if len(parts) != 4 or parts[0] != "system" or parts[1] != "serviceaccount":
@@ -380,13 +386,21 @@ def service_account_to_peer_name(
     ns, sa_name = parts[2].strip().lower(), parts[3].strip().lower()
     if not ns or not sa_name or ns != allowed_namespace.strip().lower():
         return None
-    match = _SA_PEER_RE.fullmatch(sa_name)
-    if not match:
+    norm_sa_prefix = sa_prefix.strip().lower()
+    norm_peer_prefix = peer_prefix.strip().lower()
+    if not norm_sa_prefix:
+        if not _SA_NAME_RE.fullmatch(sa_name) or sa_name == "default":
+            return None
+        suffix = sa_name
+    else:
+        if not sa_name.startswith(norm_sa_prefix):
+            return None
+        suffix = sa_name[len(norm_sa_prefix) :]
+        if not _SA_NAME_RE.fullmatch(suffix):
+            return None
+    if norm_peer_prefix and suffix.startswith(norm_peer_prefix):
         return None
-    suffix = match.group(1)
-    if suffix.startswith("ws-"):
-        return None
-    return f"ws-{suffix}"
+    return f"{norm_peer_prefix}{suffix}"
 
 
 def _jwt_precheck(token: str, *, now_epoch: float | None = None) -> tuple[bool, float | None]:
@@ -548,6 +562,8 @@ def verify_k8s_auth_headers(
     *,
     expected_audience: str = DEFAULT_K8S_AUDIENCE,
     allowed_namespace: str = DEFAULT_ALLOWED_NAMESPACE,
+    sa_prefix: str = DEFAULT_SA_PREFIX,
+    peer_prefix: str = DEFAULT_PEER_PREFIX,
     token_cache: TokenReviewCache | None = None,
     tokenreview_fn: Callable[..., dict[str, Any]] | None = None,
     env: Mapping[str, str] | None = None,
@@ -602,7 +618,10 @@ def verify_k8s_auth_headers(
         user = status.get("user") if isinstance(status.get("user"), dict) else {}
         username = str(user.get("username") or "")
         verified_peer = service_account_to_peer_name(
-            username, allowed_namespace=allowed_namespace
+            username,
+            allowed_namespace=allowed_namespace,
+            sa_prefix=sa_prefix,
+            peer_prefix=peer_prefix,
         )
         if not verified_peer:
             if token_cache is not None:

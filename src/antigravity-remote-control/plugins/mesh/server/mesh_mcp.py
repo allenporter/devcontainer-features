@@ -38,8 +38,8 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "peer_list",
         "description": (
-            "Discover sibling Antigravity devcontainer peers (from Kubernetes WS_* Services "
-            "and optional MESH_PEERS overrides) and probe their /.well-known/agent.json cards "
+            "Discover sibling Antigravity devcontainer peers (from Kubernetes Services exposing "
+            "the agy-mesh port and optional MESH_PEERS overrides) and probe their /.well-known/agent.json cards "
             "at zero LLM cost."
         ),
         "inputSchema": {
@@ -69,7 +69,7 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "peer": {
                     "type": "string",
-                    "description": "Target peer name (e.g. 'ws-backend' or 'backend').",
+                    "description": "Target peer name (e.g. 'backend' or 'ws-backend').",
                 },
                 "prompt": {
                     "type": "string",
@@ -206,13 +206,15 @@ TOOLS: list[dict[str, Any]] = [
 def _resolve_peer(
     target: str,
     peers: list[PeerEndpoint],
+    *,
+    peer_prefix: str = "",
 ) -> PeerEndpoint:
     norm = normalize_peer_name(target)
     by_name = {p.name: p for p in peers}
     if norm in by_name:
         return by_name[norm]
-    if f"ws-{norm}" in by_name:
-        return by_name[f"ws-{norm}"]
+    if peer_prefix and f"{peer_prefix}{norm}" in by_name:
+        return by_name[f"{peer_prefix}{norm}"]
     available = sorted(by_name)
     raise ValueError(
         f"Unknown peer {target!r}. Discovered peers: {available}. "
@@ -319,7 +321,8 @@ def dispatch_tool(
         }
 
     if name == "peer_delegate":
-        ep = _resolve_peer(str(args["peer"]), peers)
+        peer_prefix = str(cfg.get("MESH_PEER_PREFIX") or "").strip().lower()
+        ep = _resolve_peer(str(args["peer"]), peers, peer_prefix=peer_prefix)
         prompt = str(args["prompt"]).strip()
         if not prompt:
             raise ValueError("prompt must not be empty")

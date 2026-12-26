@@ -669,6 +669,7 @@ class MeshLoopbackEndToEndTests(unittest.TestCase):
             # Wire mutual peer registries now that ephemeral ports are known
             daemon_a._env = {
                 "MESH_PEER_NAME": "ws-personal",
+                "MESH_PEER_PREFIX": "ws-",
                 "MESH_AUTH_MODE": "hmac",
                 "MESH_PORT": str(port_a),
                 "MESH_SELF_URL": f"http://127.0.0.1:{port_a}",
@@ -1021,11 +1022,20 @@ class MeshK8sTokenReviewTests(unittest.TestCase):
             verify_k8s_auth_headers,
         )
 
-        # Strict sa-<name> mapping (rejects default, ws-*, and sa-ws-* collisions)
+        # Generic default: sa-<name> -> <name> (no hardcoded ws- prefix)
         self.assertEqual(
             service_account_to_peer_name(
                 "system:serviceaccount:devcontainers:sa-personal",
                 allowed_namespace="devcontainers",
+            ),
+            "personal",
+        )
+        # Explicit peer_prefix="ws-" maps sa-<name> -> ws-<name> and rejects collisions
+        self.assertEqual(
+            service_account_to_peer_name(
+                "system:serviceaccount:devcontainers:sa-personal",
+                allowed_namespace="devcontainers",
+                peer_prefix="ws-",
             ),
             "ws-personal",
         )
@@ -1033,12 +1043,14 @@ class MeshK8sTokenReviewTests(unittest.TestCase):
             service_account_to_peer_name(
                 "system:serviceaccount:devcontainers:ws-platform",
                 allowed_namespace="devcontainers",
+                peer_prefix="ws-",
             )
         )
         self.assertIsNone(
             service_account_to_peer_name(
                 "system:serviceaccount:devcontainers:sa-ws-personal",
                 allowed_namespace="devcontainers",
+                peer_prefix="ws-",
             )
         )
         self.assertIsNone(
@@ -1120,6 +1132,7 @@ class MeshK8sTokenReviewTests(unittest.TestCase):
             {"Authorization": f"Bearer {good_tok}", "X-Mesh-Peer": "ws-home-assistant"},
             expected_audience="agy-mesh",
             allowed_namespace="devcontainers",
+            peer_prefix="ws-",
             token_cache=cache,
             tokenreview_fn=fake_reviewer,
         )
@@ -1133,6 +1146,7 @@ class MeshK8sTokenReviewTests(unittest.TestCase):
             {"Authorization": f"Bearer {good_tok}"},
             expected_audience="agy-mesh",
             allowed_namespace="devcontainers",
+            peer_prefix="ws-",
             token_cache=cache,
             tokenreview_fn=fake_reviewer,
         )
@@ -1145,6 +1159,7 @@ class MeshK8sTokenReviewTests(unittest.TestCase):
             {"Authorization": f"Bearer {good_tok}", "X-Mesh-Peer": "ws-platform"},
             expected_audience="agy-mesh",
             allowed_namespace="devcontainers",
+            peer_prefix="ws-",
             token_cache=cache,
             tokenreview_fn=fake_reviewer,
         )
