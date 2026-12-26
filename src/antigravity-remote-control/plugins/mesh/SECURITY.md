@@ -30,14 +30,14 @@ This document captures the security assumptions, trust boundaries, and accepted 
 3. **Pod-to-Pod (peer → peer)**
    - In Kubernetes, identity uses kubelet-projected ServiceAccount JWTs (`audience: agy-mesh`, 1h TTL) validated via `TokenReview`, restricted by `MESH_SA_PREFIX` (default `sa-`) / `MESH_PEER_PREFIX` (default empty) inside `MESH_ALLOWED_NAMESPACE`.
    - Use `MESH_ALLOWED_PEERS` (comma-separated allowlist) to enforce a least-privilege topology (e.g., hub-and-spoke so worker pods and admin pods accept inbound traffic only from designated orchestrators).
-   - Inbound delegations are further bounded by each pod's local `sidecars/daemon/sidecar.json` Sentinel permissions (strictly read-only by default, one-time UI approval).
+   - Inbound delegations are further bounded by each pod's local `sidecars/daemon/sidecar.json` Sentinel permissions rendered from `MESH_PROFILE` (`vault` strictly read-only by default, or `builder` for unprivileged coding pods) and `MESH_ALLOW_USER_INTERACTIONS` (default `false`), requiring one-time UI approval.
 
 4. **Local Subprocesses / Build Scripts → Pod Credentials**
    - Untrusted build/test scripts (`npm install`, `pytest`, etc.) run as UID `1000` (`vscode`).
    - `k8s_token` mode avoids injecting any shared secret into pod `env`.
    - `mesh_peers.json` / `MESH_PEERS` static overrides are disabled in `k8s_token` mode unless `MESH_ALLOW_STATIC_PEERS=1` is explicitly set, preventing a local write from redirecting outbound `Authorization: Bearer` tokens to an attacker host.
 
-> **Important admin-pod rule**: Any `command(...)` grant in `/workspaces/.persistent/mesh-grants.json` that allows arbitrary file reads (e.g., `python3`, `cat`, `sh`) on a privileged pod can read its default ServiceAccount token at `/var/run/secrets/kubernetes.io/serviceaccount/token` — not just the `agy-mesh` token. Keep privileged pods' `mesh-grants.json` strictly read-only.
+> **Important admin-pod rule**: Any `command(...)` grant in `/workspaces/.persistent/mesh-grants.json` (or `MESH_PROFILE=builder`) that allows arbitrary file reads or code execution (e.g., `python3`, `pytest`, `cat`, `sh`) on a privileged pod can read its default ServiceAccount token at `/var/run/secrets/kubernetes.io/serviceaccount/token` — not just the `agy-mesh` token. Keep privileged/vault pods (`ws-personal`, `ws-platform`) strictly on `MESH_PROFILE=vault` (optionally with `MESH_ALLOW_USER_INTERACTIONS=true` when interactive human approval clicks are desired). Reserve `MESH_PROFILE=builder` strictly for unprivileged coding pods with no `cluster-admin` or personal secrets; it grants `write_file` only on discovered non-hidden `/workspaces/<repo>` directories and allowlisted `git`/`gh`/test commands (explicitly excluding `gh pr merge`, bare `gh`, `/workspaces/.persistent`, `/run/secrets`, `/var/run/secrets`, and `plugin_dir`).
 
 ## 3. Built-In Defensive Controls
 
