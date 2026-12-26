@@ -49,9 +49,11 @@ from lib.discovery import (  # noqa: E402
 )
 from lib.runtime import (  # noqa: E402
     IncrementalTranscriptReader,
+    extract_conversation_id,
     extract_final_response,
     read_max_step_index,
     transcript_paths,
+    wait_for_transcript_completion,
 )
 from lib.store import MeshStore  # noqa: E402
 from lib.transport import mesh_http_json  # noqa: E402
@@ -490,26 +492,220 @@ class MeshAuthAndDiscoveryTests(unittest.TestCase):
                 (2, "FULL UNTRUNCATED RESPONSE BODY"),
             )
 
-            # Terminal ERROR step fails fast instead of hanging until timeout
-            err_conv = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+            # Recoverable GENERIC / tool-execution errors must NOT terminate the turn
+            rec_conv = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+            for recoverable in (
+                {"step_index": 1, "type": "GENERIC", "status": "ERROR", "error": "file does not exist"},
+                {"step_index": 2, "type": "GENERIC", "status": "CANCELED", "error": "canceled"},
+                {"step_index": 3, "type": "GENERIC", "status": "INVALID", "error": "invalid args"},
+                {"step_index": 4, "type": "TOOL_EXECUTION", "status": "ERROR", "error": "Permission denied"},
+            ):
+                _write_transcript_lines(brain, rec_conv, [recoverable])
+                rec_reader = IncrementalTranscriptReader(rec_conv, after_step_index=-1, brain_dir=brain)
+                self.assertIsNone(rec_reader.poll())
+
+            # Following a recoverable GENERIC error with DONE PLANNER_RESPONSE completes cleanly
             _write_transcript_lines(
                 brain,
-                err_conv,
+                rec_conv,
+                [
+                    {"step_index": 1, "type": "GENERIC", "status": "ERROR", "error": "file does not exist"},
+                    {
+                        "step_index": 2,
+                        "type": "PLANNER_RESPONSE",
+                        "status": "DONE",
+                        "content": "Recovered after missing file check.",
+                    },
+                ],
+            )
+            self.assertEqual(
+                extract_final_response(rec_conv, after_step_index=-1, brain_dir=brain),
+                (2, "Recovered after missing file check."),
+            )
+
+            # Terminal ERROR_MESSAGE (status=DONE) and PLANNER_RESPONSE error statuses fail cleanly
+            err_msg_conv = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+            _write_transcript_lines(
+                brain,
+                err_msg_conv,
                 [
                     {
                         "step_index": 1,
-                        "type": "TOOL_EXECUTION",
-                        "status": "ERROR",
-                        "error": "Permission denied by Sentinel",
+                        "type": "ERROR_MESSAGE",
+                        "status": "DONE",
+                        "content": "Error: The stream was interrupted.",
                     }
                 ],
             )
-            reader = IncrementalTranscriptReader(err_conv, after_step_index=-1, brain_dir=brain)
-            outcome = reader.poll()
-            self.assertIsNotNone(outcome)
-            assert outcome is not None
-            self.assertEqual(outcome.status, "failed")
-            self.assertIn("Permission denied", outcome.error)
+            err_reader = IncrementalTranscriptReader(err_msg_conv, after_step_index=-1, brain_dir=brain)
+            err_outcome = err_reader.poll()
+            self.assertIsNotNone(err_outcome)
+            assert err_outcome is not None
+            self.assertEqual(err_outcome.status, "failed")
+            self.assertIn("stream was interrupted", err_outcome.error)
+
+            planner_err_conv = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+            _write_transcript_lines(
+                brain,
+                planner_err_conv,
+                [
+                    {
+                        "step_index": 1,
+                        "type": "PLANNER_RESPONSE",
+                        "status": "ERROR",
+                        "error": "Model generation aborted",
+                    }
+                ],
+            )
+            p_reader = IncrementalTranscriptReader(planner_err_conv, after_step_index=-1, brain_dir=brain)
+            p_outcome = p_reader.poll()
+            self.assertIsNotNone(p_outcome)
+            assert p_outcome is not None
+            self.assertEqual(p_outcome.status, "failed")
+            self.assertIn("Model generation aborted", p_outcome.error)
+
+    def test_extract_conversation_id_nested_json_ignores_prompt_uuid(self) -> None:
+        prompt_uuid = "00000000-0000-4000-8000-000000000001"
+        real_uuid = "11111111-2222-4333-8444-555555555555"
+
+        nested_payload = json.dumps(
+            {
+                "prompt": f"Investigate conversation {prompt_uuid}",
+                "metadata": {"id": prompt_uuid},
+                "response": {
+                    "newConversation": {
+                        "conversationId": real_uuid,
+                        "title": f"Follow up on {prompt_uuid}",
+                    }
+                },
+            }
+        )
+        self.assertEqual(extract_conversation_id(nested_payload), real_uuid)
+
+        conv_payload = json.dumps(
+            {
+                "metadata": {"promptRef": prompt_uuid},
+                "conversation": {"id": real_uuid},
+            }
+        )
+        self.assertEqual(extract_conversation_id(conv_payload), real_uuid)
+
+        # Plain-text fallback still works
+        self.assertEqual(
+            extract_conversation_id(f"Created conversation {real_uuid}"),
+            real_uuid,
+        )
+
+    def test_wait_for_transcript_completion_error_settle_and_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            brain = Path(td)
+
+            # 1. Transient 503 ERROR_MESSAGE followed by retry during error_settle_s recovers cleanly
+            retry_conv = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+            _write_transcript_lines(
+                brain,
+                retry_conv,
+                [
+                    {
+                        "step_index": 1,
+                        "type": "ERROR_MESSAGE",
+                        "status": "DONE",
+                        "error": "API error (attempt 1): UNAVAILABLE (code 503)",
+                    }
+                ],
+            )
+            compact, _ = transcript_paths(retry_conv, brain_dir=brain)
+
+            async def _run_retry() -> Any:
+                async def _append_recovery() -> None:
+                    await asyncio.sleep(0.06)
+                    with compact.open("a", encoding="utf-8") as fh:
+                        fh.write(
+                            json.dumps(
+                                {
+                                    "step_index": 2,
+                                    "type": "PLANNER_RESPONSE",
+                                    "status": "DONE",
+                                    "tool_calls": [{"name": "read_file"}],
+                                }
+                            )
+                            + "\n"
+                        )
+                        fh.write(
+                            json.dumps(
+                                {
+                                    "step_index": 3,
+                                    "type": "GENERIC",
+                                    "status": "ERROR",
+                                    "error": "file does not exist",
+                                }
+                            )
+                            + "\n"
+                        )
+                    await asyncio.sleep(0.04)
+                    with compact.open("a", encoding="utf-8") as fh:
+                        fh.write(
+                            json.dumps(
+                                {
+                                    "step_index": 4,
+                                    "type": "PLANNER_RESPONSE",
+                                    "status": "DONE",
+                                    "content": "Completed after 503 retry and tool error.",
+                                }
+                            )
+                            + "\n"
+                        )
+
+                writer = asyncio.create_task(_append_recovery())
+                try:
+                    return await wait_for_transcript_completion(
+                        retry_conv,
+                        after_step_index=-1,
+                        timeout_s=2.0,
+                        poll_interval_s=0.02,
+                        settle_s=0.03,
+                        error_settle_s=0.25,
+                        brain_dir=brain,
+                    )
+                finally:
+                    await writer
+
+            retry_outcome = asyncio.run(_run_retry())
+            self.assertIsNotNone(retry_outcome)
+            assert retry_outcome is not None
+            self.assertEqual(retry_outcome.status, "completed")
+            self.assertEqual(retry_outcome.step_index, 4)
+            self.assertEqual(retry_outcome.content, "Completed after 503 retry and tool error.")
+
+            # 2. Unrecovered ERROR_MESSAGE fails after error_settle_s without hanging until timeout
+            perm_conv = "ffffffff-ffff-4fff-8fff-ffffffffffff"
+            _write_transcript_lines(
+                brain,
+                perm_conv,
+                [
+                    {
+                        "step_index": 1,
+                        "type": "ERROR_MESSAGE",
+                        "status": "DONE",
+                        "error": "Terminal model failure",
+                    }
+                ],
+            )
+            perm_outcome = asyncio.run(
+                wait_for_transcript_completion(
+                    perm_conv,
+                    after_step_index=-1,
+                    timeout_s=2.0,
+                    poll_interval_s=0.02,
+                    settle_s=0.03,
+                    error_settle_s=0.06,
+                    brain_dir=brain,
+                )
+            )
+            self.assertIsNotNone(perm_outcome)
+            assert perm_outcome is not None
+            self.assertEqual(perm_outcome.status, "failed")
+            self.assertIn("Terminal model failure", perm_outcome.error)
 
     def test_redirect_refused_in_http_transport(self) -> None:
         class _RedirectHandler(http.server.BaseHTTPRequestHandler):
