@@ -288,6 +288,174 @@ class MeshAuthAndDiscoveryTests(unittest.TestCase):
                     grants_file=grants_file,
                 )
 
+    def test_render_sidecar_profiles_and_user_interactions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws_root = root / "workspaces"
+            (ws_root / "devcontainer-features").mkdir(parents=True)
+            (ws_root / "k8s-gitops").mkdir(parents=True)
+            (ws_root / ".persistent").mkdir(parents=True)
+            plugin_dir = root / "plugins" / "mesh"
+            mcp_dir = root / "mcp"
+            grants_file = ws_root / ".persistent" / "mesh-grants.json"
+
+            # 1. Default vault profile: strictly read-only, allows_user_interactions=False
+            vault_cfg = render_sidecar_mod.build_sidecar_config(
+                plugin_dir=plugin_dir,
+                workspaces_root=ws_root,
+                grants_file=grants_file,
+                mcp_schemas_dir=mcp_dir,
+                env={},
+            )
+            self.assertFalse(vault_cfg["agent_permissions"]["allows_user_interactions"])
+            vault_grants = set(vault_cfg["agent_permissions"]["access_grants"])
+            self.assertEqual(
+                vault_grants,
+                {
+                    f"read_file({mcp_dir})",
+                    f"read_file({plugin_dir}/skills)",
+                    f"read_file({ws_root / 'devcontainer-features'})",
+                    f"read_file({ws_root / 'k8s-gitops'})",
+                    "mcp(mesh_peers/peer_reply)",
+                    "mcp(mesh_peers/peer_list)",
+                    "mcp(mesh_peers/peer_status)",
+                },
+            )
+            self.assertFalse(any(g.startswith("write_file(") for g in vault_grants))
+            self.assertFalse(any(g.startswith("command(") for g in vault_grants))
+
+            # 2. Builder profile via MESH_PROFILE=builder + MESH_ALLOW_USER_INTERACTIONS=true
+            builder_cfg = render_sidecar_mod.build_sidecar_config(
+                plugin_dir=plugin_dir,
+                workspaces_root=ws_root,
+                grants_file=grants_file,
+                mcp_schemas_dir=mcp_dir,
+                env={
+                    "MESH_PROFILE": "builder",
+                    "MESH_ALLOW_USER_INTERACTIONS": "true",
+                },
+            )
+            self.assertTrue(builder_cfg["agent_permissions"]["allows_user_interactions"])
+            builder_grants = builder_cfg["agent_permissions"]["access_grants"]
+            builder_set = set(builder_grants)
+            # Vault read grants preserved
+            self.assertIn(f"read_file({mcp_dir})", builder_set)
+            self.assertIn(f"read_file({plugin_dir}/skills)", builder_set)
+            self.assertIn(f"read_file({ws_root / 'devcontainer-features'})", builder_set)
+            self.assertIn(f"read_file({ws_root / 'k8s-gitops'})", builder_set)
+            # Workspace writes granted only to discovered repos, never .persistent or ws_root
+            self.assertIn(f"write_file({ws_root / 'devcontainer-features'})", builder_set)
+            self.assertIn(f"write_file({ws_root / 'k8s-gitops'})", builder_set)
+            self.assertNotIn(f"write_file({ws_root})", builder_set)
+            self.assertNotIn(f"write_file({ws_root / '.persistent'})", builder_set)
+            self.assertFalse(any(".persistent" in g for g in builder_grants))
+            # Safe git / gh / test commands present; gh pr merge & bare gh explicitly absent
+            for expected_cmd in (
+                "command(git)",
+                "command(gh pr create)",
+                "command(gh pr list)",
+                "command(gh pr view)",
+                "command(gh pr diff)",
+                "command(gh pr checks)",
+                "command(gh pr status)",
+                "command(gh issue list)",
+                "command(gh issue view)",
+                "command(gh repo clone)",
+                "command(gh repo view)",
+                "command(pytest)",
+                "command(python3 -m pytest)",
+                "command(python3 -m unittest)",
+                "command(uv run pytest)",
+                "command(ruff)",
+                "command(mypy)",
+            ):
+                self.assertIn(expected_cmd, builder_set)
+            self.assertNotIn("command(gh pr merge)", builder_set)
+            self.assertNotIn("command(gh)", builder_set)
+
+            # 3. Empty workspaces dir in builder profile must NEVER grant write_file(ws_root)
+            empty_ws = root / "empty_workspaces"
+            (empty_ws / ".persistent").mkdir(parents=True)
+            empty_builder_cfg = render_sidecar_mod.build_sidecar_config(
+                plugin_dir=plugin_dir,
+                workspaces_root=empty_ws,
+                grants_file=grants_file,
+                mcp_schemas_dir=mcp_dir,
+                env={"MESH_PROFILE": "builder"},
+            )
+            empty_builder_grants = empty_builder_cfg["agent_permissions"]["access_grants"]
+            self.assertIn(f"read_file({empty_ws})", empty_builder_grants)
+            self.assertFalse(any(g.startswith("write_file(") for g in empty_builder_grants))
+
+            # 4. Unknown MESH_PROFILE raises ValueError
+            with self.assertRaises(ValueError):
+                render_sidecar_mod.build_sidecar_config(
+                    plugin_dir=plugin_dir,
+                    workspaces_root=ws_root,
+                    grants_file=grants_file,
+                    env={"MESH_PROFILE": "admin"},
+                )
+            with self.assertRaises(ValueError):
+                render_sidecar_mod.build_sidecar_config(
+                    plugin_dir=plugin_dir,
+                    workspaces_root=ws_root,
+                    grants_file=grants_file,
+                    profile="",
+                )
+
+            # 5. Precedence: CLI/arg > grants_file overrides > env
+            grants_file.write_text(
+                json.dumps(
+                    {
+                        "profile": "vault",
+                        "allows_user_interactions": False,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            override_cfg = render_sidecar_mod.build_sidecar_config(
+                plugin_dir=plugin_dir,
+                workspaces_root=ws_root,
+                grants_file=grants_file,
+                env={
+                    "MESH_PROFILE": "builder",
+                    "MESH_ALLOW_USER_INTERACTIONS": "1",
+                },
+            )
+            self.assertFalse(override_cfg["agent_permissions"]["allows_user_interactions"])
+            self.assertFalse(
+                any(
+                    g.startswith("write_file(")
+                    for g in override_cfg["agent_permissions"]["access_grants"]
+                )
+            )
+            arg_cfg = render_sidecar_mod.build_sidecar_config(
+                plugin_dir=plugin_dir,
+                workspaces_root=ws_root,
+                grants_file=grants_file,
+                profile="builder",
+                allows_user_interactions=True,
+                env={},
+            )
+            self.assertTrue(arg_cfg["agent_permissions"]["allows_user_interactions"])
+            self.assertIn(
+                f"write_file({ws_root / 'k8s-gitops'})",
+                arg_cfg["agent_permissions"]["access_grants"],
+            )
+
+            # 6. write_file(/workspaces) covering .persistent is rejected as unsafe
+            grants_file.write_text(
+                json.dumps({"extra_access_grants": [f"write_file({ws_root})"]}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                render_sidecar_mod.build_sidecar_config(
+                    plugin_dir=plugin_dir,
+                    workspaces_root=ws_root,
+                    grants_file=grants_file,
+                    env={},
+                )
+
     def test_mandatory_hmac_method_path_binding_and_replay_protection(self) -> None:
         secret = "test-shared-secret-value-123456"
         body = b'{"prompt":"ping"}'
