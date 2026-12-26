@@ -188,6 +188,7 @@ class MeshDaemon:
         watch_timeout_s: float = DEFAULT_WATCH_TIMEOUT_SECONDS,
         poll_interval_s: float = 0.5,
         settle_s: float = 0.35,
+        error_settle_s: float | None = None,
         max_concurrent_inbound: int | None = None,
         allowed_models: set[str] | None = None,
         tokenreview_fn: Any = None,
@@ -206,6 +207,16 @@ class MeshDaemon:
         self._settle_s = settle_s
 
         cfg_src = self._env if self._env is not None else os.environ
+        if error_settle_s is not None:
+            self._error_settle_s: float | None = max(0.0, float(error_settle_s))
+        else:
+            raw_err_settle = str(cfg_src.get("MESH_ERROR_SETTLE_SECONDS") or "").strip()
+            try:
+                self._error_settle_s = (
+                    max(0.0, float(raw_err_settle)) if raw_err_settle else None
+                )
+            except ValueError:
+                self._error_settle_s = None
         if max_concurrent_inbound is not None:
             self.max_concurrent_inbound = max(1, int(max_concurrent_inbound))
         else:
@@ -467,6 +478,7 @@ class MeshDaemon:
                     timeout_s=self._watch_timeout_s,
                     poll_interval_s=self._poll_interval_s,
                     settle_s=self._settle_s,
+                    error_settle_s=self._error_settle_s,
                     brain_dir=self._brain_dir,
                     stop_event=stop_ev,
                 )
