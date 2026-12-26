@@ -74,6 +74,8 @@ DEFAULT_MAX_CONCURRENT_INBOUND = 4
 MAX_SYNC_WAIT_SECONDS = 60.0
 DEFAULT_MAX_HOPS = 3
 HARD_MAX_HOPS = 6
+MAX_CALLBACK_REPLY_CHARS = 32_768
+HEALTHZ_CACHE_TTL_SECONDS = 5.0
 DEFAULT_WATCH_TIMEOUT_SECONDS = 1800.0
 AGENT_CARD_CACHE_TTL_SECONDS = 10.0
 LOOPBACK_IPS = frozenset({"127.0.0.1", "::1", "::ffff:127.0.0.1"})
@@ -148,11 +150,17 @@ def format_callback_prompt(
         lines.append(f"- artifacts: {sanitize_single_line(json.dumps(artifacts), max_len=512)}")
     if error_text:
         lines.append(f"- error: {sanitize_single_line(error_text, max_len=300)}")
+    safe_reply = (reply_text or "(no reply text)").strip()
+    if len(safe_reply) > MAX_CALLBACK_REPLY_CHARS:
+        safe_reply = (
+            safe_reply[:MAX_CALLBACK_REPLY_CHARS]
+            + f"\n... [truncated from {len(safe_reply)} chars]"
+        )
     lines.extend(
         [
             "",
             f'<peer_reply nonce="{boundary}">',
-            (reply_text or "(no reply text)").strip(),
+            safe_reply,
             f"</peer_reply nonce=\"{boundary}\">",
         ]
     )
@@ -162,12 +170,14 @@ def format_callback_prompt(
 def _post_discord_cc(
     channel_id: str, content: str, secrets_path: str | Path | None = None
 ) -> None:
-    """Best-effort optional Discord notification with strict numeric + allowlist validation."""
+    """Best-effort optional Discord notification (disabled unless `MESH_ENABLE_DISCORD_CC=1`)."""
     cid = str(channel_id or "").strip()
     if not cid.isdigit() or len(cid) < 15 or len(cid) > 22:
         log.warning("Refusing Discord cc for invalid channel_id: %r", channel_id)
         return
     cfg = load_secrets(secrets_path)
+    if str(cfg.get("MESH_ENABLE_DISCORD_CC") or "").strip().lower() not in ("1", "true", "yes"):
+        return
     token = cfg.get("DISCORD_BOT_TOKEN", "").strip()
     if not token:
         return
@@ -257,7 +267,21 @@ class MeshDaemon:
         self._allowed_namespace = str(
             cfg_src.get(ALLOWED_NAMESPACE_ENV_KEY) or DEFAULT_ALLOWED_NAMESPACE
         ).strip()
+        raw_peers = str(cfg_src.get("MESH_ALLOWED_PEERS") or "").strip()
+        self.allowed_peers: set[str] | None = (
+            {normalize_peer_name(p) for p in raw_peers.split(",") if p.strip()}
+            if raw_peers
+            else None
+        )
+        raw_max_hops = str(cfg_src.get("MESH_MAX_HOPS") or "").strip()
+        self.local_max_hops = (
+            max(1, min(int(raw_max_hops), HARD_MAX_HOPS))
+            if raw_max_hops.isdigit()
+            else DEFAULT_MAX_HOPS
+        )
         self._conn_sem = asyncio.Semaphore(MAX_CONCURRENT_CONNECTIONS)
+        self._inflight_inbound: set[str] = set()
+        self._healthz_cache: tuple[float, int, int] | None = None
 
         # Cached secret (invalidated by file mtime) & Agent Card metadata (10s TTL)
         self._secret_cache: tuple[float, str] | None = None
@@ -411,6 +435,7 @@ class MeshDaemon:
         skip_callback: bool = False,
     ) -> dict[str, Any] | None:
         """Mark an inbound task turn completed, stop its watcher, wake sync waiters, and send callback."""
+        self._inflight_inbound.discard(task_id)
         key = (task_id, turn_count)
         stop_ev = self._watcher_stops.get(key)
         if stop_ev is not None:
@@ -604,7 +629,11 @@ class MeshDaemon:
 
         try:
             hop_count = int(body.get("hop_count", 0))
-            max_hops = min(int(body.get("max_hops", DEFAULT_MAX_HOPS)), HARD_MAX_HOPS)
+            max_hops = min(
+                int(body.get("max_hops", self.local_max_hops)),
+                self.local_max_hops,
+                HARD_MAX_HOPS,
+            )
         except (TypeError, ValueError):
             return 400, {"error": "invalid_hop_budget"}
         if max_hops < 1 or hop_count < 0 or hop_count >= max_hops:
@@ -644,79 +673,92 @@ class MeshDaemon:
                 return 403, {"error": "peer_does_not_own_task"}
             if not existing.get("local_conversation_id"):
                 return 404, {"error": "missing_local_conversation", "task_id": task_id}
-            if existing.get("status") == "running":
+            if existing.get("status") == "running" or task_id in self._inflight_inbound:
                 return 409, {
                     "error": "task_already_running",
                     "task_id": task_id,
                     "turn_count": existing["turn_count"],
                 }
-
-            local_conv_id = str(existing["local_conversation_id"])
-            baseline_step = await asyncio.to_thread(
-                read_max_step_index, local_conv_id, brain_dir=self._brain_dir
-            )
-            task = await asyncio.to_thread(
-                self.store.record_followup, task_id, prompt=prompt, status="running"
-            )
-            turn_count = int(task["turn_count"])
-            wrapped = format_inbound_prompt(
-                task_id=task_id,
-                from_peer=from_peer,
-                title=title or task.get("title", ""),
-                prompt=prompt,
-                hop_count=hop_count + 1,
-                max_hops=max_hops,
-                follow_up=True,
-            )
-            turn_ev = self._event_for_turn(task_id, turn_count)
-            turn_ev.clear()
-            await self.runner.send_message(local_conv_id, wrapped, title=title)
-        else:
-            active_inbound = await asyncio.to_thread(
-                self.store.count_tasks, direction="inbound", status="running"
-            )
-            if active_inbound >= self.max_concurrent_inbound:
+            if len(self._inflight_inbound) >= self.max_concurrent_inbound:
                 return 429, {
                     "error": "too_many_concurrent_tasks",
-                    "active_inbound": active_inbound,
+                    "active_inbound": len(self._inflight_inbound),
                     "max_concurrent_inbound": self.max_concurrent_inbound,
                 }
-
-            baseline_step = -1
-            turn_count = 1
-            wrapped = format_inbound_prompt(
-                task_id=task_id,
-                from_peer=from_peer,
-                title=title,
-                prompt=prompt,
-                hop_count=hop_count + 1,
-                max_hops=max_hops,
-                follow_up=False,
-            )
-            conv_title = (
-                f"Mesh ({from_peer}): {title}"
-                if title
-                else f"Mesh ({from_peer}): {sanitize_single_line(prompt, max_len=48)}"
-            )
-            local_conv_id = await self.runner.new_conversation(conv_title, wrapped, model=model)
-            # Never store untrusted caller-supplied callback_url; callback always resolves via local discovery
-            task = await asyncio.to_thread(
-                self.store.upsert_task,
-                task_id=task_id,
-                direction="inbound",
-                peer_name=from_peer,
-                title=title,
-                prompt=prompt,
-                status="running",
-                turn_count=1,
-                hop_count=hop_count + 1,
-                max_hops=max_hops,
-                local_conversation_id=local_conv_id,
-                caller_conversation_id=caller_conv_id,
-                callback_url="",
-            )
-            turn_ev = self._event_for_turn(task_id, turn_count)
-            turn_ev.clear()
+            # Reserve slot synchronously before any await (prevents TOCTOU concurrency bypass)
+            self._inflight_inbound.add(task_id)
+            try:
+                local_conv_id = str(existing["local_conversation_id"])
+                baseline_step = await asyncio.to_thread(
+                    read_max_step_index, local_conv_id, brain_dir=self._brain_dir
+                )
+                task = await asyncio.to_thread(
+                    self.store.record_followup, task_id, prompt=prompt, status="running"
+                )
+                turn_count = int(task["turn_count"])
+                wrapped = format_inbound_prompt(
+                    task_id=task_id,
+                    from_peer=from_peer,
+                    title=title or task.get("title", ""),
+                    prompt=prompt,
+                    hop_count=hop_count + 1,
+                    max_hops=max_hops,
+                    follow_up=True,
+                )
+                turn_ev = self._event_for_turn(task_id, turn_count)
+                turn_ev.clear()
+                await self.runner.send_message(local_conv_id, wrapped, title=title)
+            except BaseException:
+                self._inflight_inbound.discard(task_id)
+                raise
+        else:
+            if len(self._inflight_inbound) >= self.max_concurrent_inbound:
+                return 429, {
+                    "error": "too_many_concurrent_tasks",
+                    "active_inbound": len(self._inflight_inbound),
+                    "max_concurrent_inbound": self.max_concurrent_inbound,
+                }
+            # Reserve slot synchronously before awaiting new_conversation/upsert_task
+            self._inflight_inbound.add(task_id)
+            try:
+                baseline_step = -1
+                turn_count = 1
+                wrapped = format_inbound_prompt(
+                    task_id=task_id,
+                    from_peer=from_peer,
+                    title=title,
+                    prompt=prompt,
+                    hop_count=hop_count + 1,
+                    max_hops=max_hops,
+                    follow_up=False,
+                )
+                conv_title = (
+                    f"Mesh ({from_peer}): {title}"
+                    if title
+                    else f"Mesh ({from_peer}): {sanitize_single_line(prompt, max_len=48)}"
+                )
+                local_conv_id = await self.runner.new_conversation(conv_title, wrapped, model=model)
+                # Never store untrusted caller-supplied callback_url; callback always resolves via local discovery
+                task = await asyncio.to_thread(
+                    self.store.upsert_task,
+                    task_id=task_id,
+                    direction="inbound",
+                    peer_name=from_peer,
+                    title=title,
+                    prompt=prompt,
+                    status="running",
+                    turn_count=1,
+                    hop_count=hop_count + 1,
+                    max_hops=max_hops,
+                    local_conversation_id=local_conv_id,
+                    caller_conversation_id=caller_conv_id,
+                    callback_url="",
+                )
+                turn_ev = self._event_for_turn(task_id, turn_count)
+                turn_ev.clear()
+            except BaseException:
+                self._inflight_inbound.discard(task_id)
+                raise
 
         turn_key = (task_id, turn_count)
         if wait_seconds > 0:
@@ -913,199 +955,221 @@ class MeshDaemon:
             peer_ip = str(peername[0]) if isinstance(peername, (tuple, list)) and peername else ""
             is_loopback = peer_ip in LOOPBACK_IPS
 
-            async with self._conn_sem:
+            # Never starve local loopback `peer_reply` callbacks behind remote connections
+            if not is_loopback:
+                await self._conn_sem.acquire()
+            try:
+                # Single overall deadline for request line + headers + body defeats Slowloris
                 try:
-                    # Single overall deadline for request line + headers + body defeats Slowloris
-                    try:
-                        async with asyncio.timeout(REQUEST_DEADLINE_SECONDS):
-                            req_line_b = await reader.readline()
-                            if not req_line_b:
-                                return
-                            parts = req_line_b.decode("iso-8859-1", errors="replace").strip().split()
-                            if len(parts) < 2:
-                                await _write_json(writer, 400, {"error": "malformed_request_line"})
-                                return
-                            method, raw_target = parts[0].upper(), parts[1]
-                            parsed = urlsplit(raw_target)
-                            path = parsed.path or "/"
-                            auth_target = f"{path}?{parsed.query}" if parsed.query else path
+                    async with asyncio.timeout(REQUEST_DEADLINE_SECONDS):
+                        req_line_b = await reader.readline()
+                        if not req_line_b:
+                            return
+                        parts = req_line_b.decode("iso-8859-1", errors="replace").strip().split()
+                        if len(parts) < 2:
+                            await _write_json(writer, 400, {"error": "malformed_request_line"})
+                            return
+                        method, raw_target = parts[0].upper(), parts[1]
+                        parsed = urlsplit(raw_target)
+                        path = parsed.path or "/"
+                        auth_target = f"{path}?{parsed.query}" if parsed.query else path
 
-                            headers: dict[str, str] = {}
-                            for _ in range(MAX_HEADERS + 1):
-                                line_b = await reader.readline()
-                                if line_b in (b"\r\n", b"\n", b""):
-                                    break
-                                if len(headers) >= MAX_HEADERS:
-                                    await _write_json(writer, 400, {"error": "too_many_headers"})
-                                    return
-                                line = line_b.decode("iso-8859-1", errors="replace").strip()
-                                if ":" in line:
-                                    k, v = line.split(":", 1)
-                                    headers[k.strip().lower()] = v.strip()
-
-                            raw_clen = headers.get("content-length", "0").strip()
-                            if raw_clen and not raw_clen.isdigit():
-                                await _write_json(writer, 400, {"error": "invalid_content_length"})
+                        headers: dict[str, str] = {}
+                        for _ in range(MAX_HEADERS + 1):
+                            line_b = await reader.readline()
+                            if line_b in (b"\r\n", b"\n", b""):
+                                break
+                            if len(headers) >= MAX_HEADERS:
+                                await _write_json(writer, 400, {"error": "too_many_headers"})
                                 return
-                            clen = int(raw_clen or "0")
-                            if clen > MAX_BODY_BYTES:
-                                await _write_json(writer, 413, {"error": "payload_too_large"})
-                                return
-                            raw_body = await reader.readexactly(clen) if clen > 0 else b""
-                    except TimeoutError:
-                        await _write_json(writer, 408, {"error": "request_timeout"})
-                        return
-                    except asyncio.IncompleteReadError:
-                        await _write_json(writer, 400, {"error": "incomplete_body"})
-                        return
-                    except ValueError:
-                        await _write_json(writer, 400, {"error": "line_too_long"})
-                        return
+                            line = line_b.decode("iso-8859-1", errors="replace").strip()
+                            if ":" in line:
+                                k, v = line.split(":", 1)
+                                headers[k.strip().lower()] = v.strip()
 
-                    # Unauthenticated minimal liveness check
-                    if method == "GET" and path == "/healthz":
+                        raw_clen = headers.get("content-length", "0").strip()
+                        if raw_clen and not raw_clen.isdigit():
+                            await _write_json(writer, 400, {"error": "invalid_content_length"})
+                            return
+                        clen = int(raw_clen or "0")
+                        if clen > MAX_BODY_BYTES:
+                            await _write_json(writer, 413, {"error": "payload_too_large"})
+                            return
+                        raw_body = await reader.readexactly(clen) if clen > 0 else b""
+                except TimeoutError:
+                    await _write_json(writer, 408, {"error": "request_timeout"})
+                    return
+                except asyncio.IncompleteReadError:
+                    await _write_json(writer, 400, {"error": "incomplete_body"})
+                    return
+                except ValueError:
+                    await _write_json(writer, 400, {"error": "line_too_long"})
+                    return
+
+                # Unauthenticated minimal liveness check (cached 5s to avoid SQLite contention)
+                if method == "GET" and path == "/healthz":
+                    now_m = time.monotonic()
+                    if self._healthz_cache is not None and (now_m - self._healthz_cache[0]) < HEALTHZ_CACHE_TTL_SECONDS:
+                        active_in, active_out = self._healthz_cache[1], self._healthz_cache[2]
+                    else:
                         active_in = await asyncio.to_thread(
                             self.store.count_tasks, direction="inbound", status="running"
                         )
                         active_out = await asyncio.to_thread(
                             self.store.count_tasks, direction="outbound", status="running"
                         )
+                        self._healthz_cache = (now_m, active_in, active_out)
+                    await _write_json(
+                        writer,
+                        200,
+                        {
+                            "status": "ok",
+                            "peer": self.peer_name,
+                            "version": VERSION,
+                            "active_inbound": active_in,
+                            "active_outbound": active_out,
+                        },
+                    )
+                    return
+
+                # Mandatory auth on all other routes: K8s TokenReview (projected SA JWT) or HMAC-SHA256
+                if self._auth_mode == "k8s_token":
+                    ok, reason, auth_peer = await asyncio.to_thread(
+                        verify_k8s_auth_headers,
+                        headers,
+                        expected_audience=self._k8s_audience,
+                        allowed_namespace=self._allowed_namespace,
+                        token_cache=self._token_cache,
+                        tokenreview_fn=self._tokenreview_fn,
+                        env=self._env,
+                    )
+                else:
+                    secret = await self._get_secret()
+                    ok, reason, auth_peer = verify_auth_headers(
+                        headers,
+                        method=method,
+                        path=auth_target,
+                        body=raw_body,
+                        expected_secret=secret,
+                        replay_cache=self._replay_cache,
+                    )
+                if not ok:
+                    await _write_json(writer, 401, {"error": "unauthorized", "reason": reason})
+                    return
+
+                norm_auth_peer = normalize_peer_name(auth_peer)
+                is_self_local = is_loopback and norm_auth_peer == self.peer_name
+
+                if (
+                    not is_self_local
+                    and self.allowed_peers is not None
+                    and norm_auth_peer not in self.allowed_peers
+                ):
+                    await _write_json(
+                        writer,
+                        403,
+                        {"error": "peer_not_allowed", "authenticated_peer": norm_auth_peer},
+                    )
+                    return
+
+                if method == "GET" and path == "/.well-known/agent.json":
+                    card = await self._get_agent_card()
+                    await _write_json(writer, 200, card)
+                    return
+
+                if method == "GET" and path == "/tasks":
+                    qs = parse_qs(parsed.query)
+                    status = (qs.get("status") or [None])[0]
+                    limit_raw = (qs.get("limit") or ["25"])[0]
+                    limit = int(limit_raw) if str(limit_raw).isdigit() else 25
+                    if is_self_local:
+                        direction = (qs.get("direction") or [None])[0]
+                        peer_filter = (qs.get("peer") or [None])[0]
+                    else:
+                        # Remote peers may ONLY list their own inbound delegations
+                        direction = "inbound"
+                        peer_filter = norm_auth_peer
+                    tasks = await asyncio.to_thread(
+                        self.store.list_tasks,
+                        direction=direction,
+                        status=status,
+                        peer_name=peer_filter,
+                        limit=limit,
+                    )
+                    await _write_json(
+                        writer,
+                        200,
+                        {"peer": self.peer_name, "tasks": tasks},
+                    )
+                    return
+
+                if method == "GET" and path.startswith("/tasks/"):
+                    raw_task_id = path[len("/tasks/") :].strip("/")
+                    try:
+                        task_id = validate_task_id(raw_task_id)
+                    except ValueError:
                         await _write_json(
-                            writer,
-                            200,
-                            {
-                                "status": "ok",
-                                "peer": self.peer_name,
-                                "version": VERSION,
-                                "active_inbound": active_in,
-                                "active_outbound": active_out,
-                            },
+                            writer, 400, {"error": "invalid_task_id", "task_id": raw_task_id}
                         )
                         return
+                    task = await asyncio.to_thread(self.store.get_task, task_id)
+                    if task is None:
+                        await _write_json(
+                            writer, 404, {"error": "task_not_found", "task_id": task_id}
+                        )
+                        return
+                    if not is_self_local and (
+                        task.get("direction") != "inbound"
+                        or task.get("peer_name") != norm_auth_peer
+                    ):
+                        # Hide existence of tasks owned by other peers or outbound rows
+                        await _write_json(
+                            writer, 404, {"error": "task_not_found", "task_id": task_id}
+                        )
+                        return
+                    await _write_json(writer, 200, {"peer": self.peer_name, "task": task})
+                    return
 
-                    # Mandatory auth on all other routes: K8s TokenReview (projected SA JWT) or HMAC-SHA256
-                    if self._auth_mode == "k8s_token":
-                        ok, reason, auth_peer = await asyncio.to_thread(
-                            verify_k8s_auth_headers,
-                            headers,
-                            expected_audience=self._k8s_audience,
-                            allowed_namespace=self._allowed_namespace,
-                            token_cache=self._token_cache,
-                            tokenreview_fn=self._tokenreview_fn,
-                            env=self._env,
+                if method == "POST" and path in ("/tasks/send", "/tasks/reply", "/tasks/callback"):
+                    try:
+                        body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        await _write_json(writer, 400, {"error": "invalid_json"})
+                        return
+                    if not isinstance(body, dict):
+                        await _write_json(writer, 400, {"error": "expected_json_object"})
+                        return
+
+                    if path == "/tasks/send":
+                        status_code, resp = await self.handle_task_send(
+                            body, auth_peer=auth_peer
+                        )
+                    elif path == "/tasks/reply":
+                        status_code, resp = await self.handle_task_reply(
+                            body, is_loopback=is_self_local
                         )
                     else:
-                        secret = await self._get_secret()
-                        ok, reason, auth_peer = verify_auth_headers(
-                            headers,
-                            method=method,
-                            path=auth_target,
-                            body=raw_body,
-                            expected_secret=secret,
-                            replay_cache=self._replay_cache,
+                        status_code, resp = await self.handle_task_callback(
+                            body, auth_peer=auth_peer
                         )
-                    if not ok:
-                        await _write_json(writer, 401, {"error": "unauthorized", "reason": reason})
-                        return
+                    await _write_json(writer, status_code, resp)
+                    return
 
-                    is_self_local = is_loopback and normalize_peer_name(auth_peer) == self.peer_name
-
-                    if method == "GET" and path == "/.well-known/agent.json":
-                        card = await self._get_agent_card()
-                        await _write_json(writer, 200, card)
-                        return
-
-                    if method == "GET" and path == "/tasks":
-                        qs = parse_qs(parsed.query)
-                        status = (qs.get("status") or [None])[0]
-                        limit_raw = (qs.get("limit") or ["25"])[0]
-                        limit = int(limit_raw) if str(limit_raw).isdigit() else 25
-                        if is_self_local:
-                            direction = (qs.get("direction") or [None])[0]
-                            peer_filter = (qs.get("peer") or [None])[0]
-                        else:
-                            # Remote peers may ONLY list their own inbound delegations
-                            direction = "inbound"
-                            peer_filter = normalize_peer_name(auth_peer)
-                        tasks = await asyncio.to_thread(
-                            self.store.list_tasks,
-                            direction=direction,
-                            status=status,
-                            peer_name=peer_filter,
-                            limit=limit,
-                        )
-                        await _write_json(
-                            writer,
-                            200,
-                            {"peer": self.peer_name, "tasks": tasks},
-                        )
-                        return
-
-                    if method == "GET" and path.startswith("/tasks/"):
-                        raw_task_id = path[len("/tasks/") :].strip("/")
-                        try:
-                            task_id = validate_task_id(raw_task_id)
-                        except ValueError:
-                            await _write_json(
-                                writer, 400, {"error": "invalid_task_id", "task_id": raw_task_id}
-                            )
-                            return
-                        task = await asyncio.to_thread(self.store.get_task, task_id)
-                        if task is None:
-                            await _write_json(
-                                writer, 404, {"error": "task_not_found", "task_id": task_id}
-                            )
-                            return
-                        if not is_self_local and (
-                            task.get("direction") != "inbound"
-                            or task.get("peer_name") != normalize_peer_name(auth_peer)
-                        ):
-                            # Hide existence of tasks owned by other peers or outbound rows
-                            await _write_json(
-                                writer, 404, {"error": "task_not_found", "task_id": task_id}
-                            )
-                            return
-                        await _write_json(writer, 200, {"peer": self.peer_name, "task": task})
-                        return
-
-                    if method == "POST" and path in ("/tasks/send", "/tasks/reply", "/tasks/callback"):
-                        try:
-                            body = json.loads(raw_body.decode("utf-8")) if raw_body else {}
-                        except (UnicodeDecodeError, json.JSONDecodeError):
-                            await _write_json(writer, 400, {"error": "invalid_json"})
-                            return
-                        if not isinstance(body, dict):
-                            await _write_json(writer, 400, {"error": "expected_json_object"})
-                            return
-
-                        if path == "/tasks/send":
-                            status_code, resp = await self.handle_task_send(
-                                body, auth_peer=auth_peer
-                            )
-                        elif path == "/tasks/reply":
-                            status_code, resp = await self.handle_task_reply(
-                                body, is_loopback=is_self_local
-                            )
-                        else:
-                            status_code, resp = await self.handle_task_callback(
-                                body, auth_peer=auth_peer
-                            )
-                        await _write_json(writer, status_code, resp)
-                        return
-
-                    await _write_json(writer, 404, {"error": "not_found"})
-                except Exception as exc:
-                    log.warning("Mesh daemon request error: %s", exc)
-                    try:
-                        await _write_json(writer, 500, {"error": "internal_server_error"})
-                    except Exception:
-                        pass
-                finally:
-                    writer.close()
-                    try:
-                        await writer.wait_closed()
-                    except Exception:
-                        pass
+                await _write_json(writer, 404, {"error": "not_found"})
+            except Exception as exc:
+                log.warning("Mesh daemon request error: %s", exc)
+                try:
+                    await _write_json(writer, 500, {"error": "internal_server_error"})
+                except Exception:
+                    pass
+            finally:
+                if not is_loopback:
+                    self._conn_sem.release()
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except Exception:
+                    pass
 
         return await asyncio.start_server(_handle, host, port)
 

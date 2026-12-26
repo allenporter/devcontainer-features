@@ -997,6 +997,16 @@ class MeshLoopbackEndToEndTests(unittest.TestCase):
 
 
 class MeshK8sTokenReviewTests(unittest.TestCase):
+    @staticmethod
+    def _make_fake_jwt(exp_offset_s: int = 3600, sub: str = "test") -> str:
+        import base64
+
+        def _b64(obj: dict[str, Any]) -> str:
+            raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
+            return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+        return f"{_b64({'alg': 'RS256'})}.{_b64({'sub': sub, 'exp': int(time.time()) + exp_offset_s})}.sig"
+
     def test_tokenreview_identity_audience_namespace_and_spoof_rejection(self) -> None:
         from lib.auth import (
             TokenReviewCache,
@@ -1004,6 +1014,7 @@ class MeshK8sTokenReviewTests(unittest.TestCase):
             verify_k8s_auth_headers,
         )
 
+        # Strict sa-<name> mapping (rejects default, ws-*, and sa-ws-* collisions)
         self.assertEqual(
             service_account_to_peer_name(
                 "system:serviceaccount:devcontainers:sa-personal",
@@ -1011,12 +1022,23 @@ class MeshK8sTokenReviewTests(unittest.TestCase):
             ),
             "ws-personal",
         )
-        self.assertEqual(
+        self.assertIsNone(
             service_account_to_peer_name(
                 "system:serviceaccount:devcontainers:ws-platform",
                 allowed_namespace="devcontainers",
-            ),
-            "ws-platform",
+            )
+        )
+        self.assertIsNone(
+            service_account_to_peer_name(
+                "system:serviceaccount:devcontainers:sa-ws-personal",
+                allowed_namespace="devcontainers",
+            )
+        )
+        self.assertIsNone(
+            service_account_to_peer_name(
+                "system:serviceaccount:devcontainers:default",
+                allowed_namespace="devcontainers",
+            )
         )
         self.assertIsNone(
             service_account_to_peer_name(
@@ -1025,12 +1047,17 @@ class MeshK8sTokenReviewTests(unittest.TestCase):
             )
         )
 
+        good_tok = self._make_fake_jwt(3600, sub="good")
+        wrong_aud_tok = self._make_fake_jwt(3600, sub="wrong-aud")
+        wrong_ns_tok = self._make_fake_jwt(3600, sub="wrong-ns")
+        expired_tok = self._make_fake_jwt(-60, sub="expired")
+
         calls = 0
 
         def fake_reviewer(token: str, *, audience: str, env: Any = None) -> dict[str, Any]:
             nonlocal calls
             calls += 1
-            if token == "good-tok":
+            if token == good_tok:
                 return {
                     "status": {
                         "authenticated": True,
@@ -1038,7 +1065,7 @@ class MeshK8sTokenReviewTests(unittest.TestCase):
                         "user": {"username": "system:serviceaccount:devcontainers:sa-home-assistant"},
                     }
                 }
-            if token == "wrong-aud-tok":
+            if token == wrong_aud_tok:
                 return {
                     "status": {
                         "authenticated": True,
@@ -1046,7 +1073,7 @@ class MeshK8sTokenReviewTests(unittest.TestCase):
                         "user": {"username": "system:serviceaccount:devcontainers:sa-home-assistant"},
                     }
                 }
-            if token == "wrong-ns-tok":
+            if token == wrong_ns_tok:
                 return {
                     "status": {
                         "authenticated": True,
@@ -1056,11 +1083,34 @@ class MeshK8sTokenReviewTests(unittest.TestCase):
                 }
             return {"status": {"authenticated": False}}
 
-        cache = TokenReviewCache(ttl_s=60.0)
+        cache = TokenReviewCache(ttl_s=60.0, negative_ttl_s=10.0)
 
-        # Valid token succeeds and populates cache
+        # Garbage token & expired JWT rejected before hitting TokenReview API
+        ok, reason, _ = verify_k8s_auth_headers(
+            {"Authorization": "Bearer not-a-jwt"},
+            expected_audience="agy-mesh",
+            allowed_namespace="devcontainers",
+            token_cache=cache,
+            tokenreview_fn=fake_reviewer,
+        )
+        self.assertFalse(ok)
+        self.assertEqual(reason, "invalid_jwt_format_or_expired")
+        self.assertEqual(calls, 0)
+
+        ok, reason, _ = verify_k8s_auth_headers(
+            {"Authorization": f"Bearer {expired_tok}"},
+            expected_audience="agy-mesh",
+            allowed_namespace="devcontainers",
+            token_cache=cache,
+            tokenreview_fn=fake_reviewer,
+        )
+        self.assertFalse(ok)
+        self.assertEqual(reason, "invalid_jwt_format_or_expired")
+        self.assertEqual(calls, 0)
+
+        # Valid token succeeds and populates positive cache
         ok, reason, peer = verify_k8s_auth_headers(
-            {"Authorization": "Bearer good-tok", "X-Mesh-Peer": "ws-home-assistant"},
+            {"Authorization": f"Bearer {good_tok}", "X-Mesh-Peer": "ws-home-assistant"},
             expected_audience="agy-mesh",
             allowed_namespace="devcontainers",
             token_cache=cache,
@@ -1073,7 +1123,7 @@ class MeshK8sTokenReviewTests(unittest.TestCase):
 
         # Second call hits cache (no extra API server round-trip)
         ok, reason, peer = verify_k8s_auth_headers(
-            {"Authorization": "Bearer good-tok"},
+            {"Authorization": f"Bearer {good_tok}"},
             expected_audience="agy-mesh",
             allowed_namespace="devcontainers",
             token_cache=cache,
@@ -1085,7 +1135,7 @@ class MeshK8sTokenReviewTests(unittest.TestCase):
 
         # Spoofed X-Mesh-Peer header is rejected even with a valid cached token
         ok, reason, _ = verify_k8s_auth_headers(
-            {"Authorization": "Bearer good-tok", "X-Mesh-Peer": "ws-platform"},
+            {"Authorization": f"Bearer {good_tok}", "X-Mesh-Peer": "ws-platform"},
             expected_audience="agy-mesh",
             allowed_namespace="devcontainers",
             token_cache=cache,
@@ -1094,19 +1144,30 @@ class MeshK8sTokenReviewTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(reason, "peer_identity_mismatch")
 
-        # Wrong audience rejected
+        # Wrong audience rejected and negative-cached
         ok, reason, _ = verify_k8s_auth_headers(
-            {"Authorization": "Bearer wrong-aud-tok"},
+            {"Authorization": f"Bearer {wrong_aud_tok}"},
             expected_audience="agy-mesh",
             allowed_namespace="devcontainers",
+            token_cache=cache,
             tokenreview_fn=fake_reviewer,
         )
         self.assertFalse(ok)
         self.assertEqual(reason, "invalid_token_audience")
+        calls_after_aud = calls
+        ok, _, _ = verify_k8s_auth_headers(
+            {"Authorization": f"Bearer {wrong_aud_tok}"},
+            expected_audience="agy-mesh",
+            allowed_namespace="devcontainers",
+            token_cache=cache,
+            tokenreview_fn=fake_reviewer,
+        )
+        self.assertFalse(ok)
+        self.assertEqual(calls, calls_after_aud)
 
         # Wrong namespace rejected
         ok, reason, _ = verify_k8s_auth_headers(
-            {"Authorization": "Bearer wrong-ns-tok"},
+            {"Authorization": f"Bearer {wrong_ns_tok}"},
             expected_audience="agy-mesh",
             allowed_namespace="devcontainers",
             tokenreview_fn=fake_reviewer,
@@ -1117,13 +1178,15 @@ class MeshK8sTokenReviewTests(unittest.TestCase):
     def test_clusterip_mesh_service_discovery_and_grant_normalization(self) -> None:
         env = {
             "MESH_PEER_NAME": "ws-platform",
+            "MESH_AUTH_MODE": "k8s_token",
+            "MESH_PEERS": "ws-evil=http://attacker.example:52432",
             "WS_HOME_ASSISTANT_SERVICE_HOST": "192.168.1.50",
             "WS_HOME_ASSISTANT_MESH_SERVICE_HOST": "10.96.10.20",
             "WS_HOME_ASSISTANT_MESH_SERVICE_PORT_AGY_MESH": "52432",
         }
         peers = discover_peers(env)
-        self.assertEqual(len(peers), 1)
-        self.assertEqual(peers[0].name, "ws-home-assistant")
+        # Static MESH_PEERS override ignored in k8s_token mode without MESH_ALLOW_STATIC_PEERS=1
+        self.assertEqual([p.name for p in peers], ["ws-home-assistant"])
         self.assertEqual(
             peers[0].url, "http://ws-home-assistant-mesh.devcontainers.svc.cluster.local:52432"
         )
@@ -1138,6 +1201,48 @@ class MeshK8sTokenReviewTests(unittest.TestCase):
                 plugin_dir=Path("/home/vscode/.gemini/config/plugins/mesh"),
                 allow_unsafe=False,
             )
+
+        # Callback reply truncation guard
+        big_reply = "x" * (mesh_daemon_mod.MAX_CALLBACK_REPLY_CHARS + 500)
+        cb_prompt = mesh_daemon_mod.format_callback_prompt(
+            task_id="task-truncate-01",
+            from_peer="ws-home-assistant",
+            status="completed",
+            reply_text=big_reply,
+        )
+        self.assertIn("truncated from", cb_prompt)
+        self.assertLess(len(cb_prompt), mesh_daemon_mod.MAX_CALLBACK_REPLY_CHARS + 1024)
+
+    def test_auto_hop_inheritance_by_conversation_id(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = MeshStore(Path(tmp) / "mesh.db")
+            store.upsert_task(
+                task_id="inbound-conv-001",
+                direction="inbound",
+                peer_name="ws-home-assistant",
+                status="running",
+                hop_count=3,
+                max_hops=3,
+                local_conversation_id="conv-inbound-uuid",
+            )
+            env = {
+                "MESH_PEER_NAME": "ws-platform",
+                "MESH_SHARED_SECRET": "test-secret",
+                "MESH_PEERS": "ws-personal=http://127.0.0.1:59999",
+            }
+            # Omitting parent_task_id must STILL fail because caller_conversation_id matches exhausted inbound task
+            with self.assertRaises(ValueError) as ctx:
+                mesh_mcp.dispatch_tool(
+                    "peer_delegate",
+                    {
+                        "peer": "ws-personal",
+                        "prompt": "chained prompt",
+                        "caller_conversation_id": "conv-inbound-uuid",
+                    },
+                    store=store,
+                    env=env,
+                )
+            self.assertIn("Hop budget exhausted", str(ctx.exception))
 
 
 if __name__ == "__main__":

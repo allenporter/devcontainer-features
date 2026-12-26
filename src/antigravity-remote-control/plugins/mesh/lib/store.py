@@ -362,6 +362,24 @@ class MeshStore:
             return self._row_to_dict(row) if row is not None else None
 
     @with_sqlite_retry()
+    def find_inbound_by_conversation(self, conversation_id: str) -> dict[str, Any] | None:
+        """Return the most recent inbound task bound to `local_conversation_id`, if any."""
+        cid = str(conversation_id or "").strip()
+        if not cid:
+            return None
+        with connect_sqlite(self.db_path, write=False) as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM mesh_tasks
+                WHERE direction = 'inbound' AND local_conversation_id = ?
+                ORDER BY updated_at DESC
+                LIMIT 1
+                """,
+                (cid,),
+            ).fetchone()
+            return self._row_to_dict(row) if row is not None else None
+
+    @with_sqlite_retry()
     def list_tasks(
         self,
         *,

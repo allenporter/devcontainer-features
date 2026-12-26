@@ -236,8 +236,15 @@ def discover_peers(
             ip=ip,
         )
 
-    for name, ep in _parse_static_peers(src, peers_file=peers_file).items():
-        peers[name] = ep
+    auth_mode = str(src.get("MESH_AUTH_MODE") or "").strip().lower()
+    allow_static = str(src.get("MESH_ALLOW_STATIC_PEERS") or "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    if peers_file is not None or auth_mode != "k8s_token" or allow_static:
+        for name, ep in _parse_static_peers(src, peers_file=peers_file).items():
+            peers[name] = ep
 
     if not include_self:
         peers.pop(self_name, None)

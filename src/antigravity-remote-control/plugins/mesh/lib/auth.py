@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import base64
 import fcntl
 import hashlib
 import hmac
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import ssl
 import tempfile
@@ -32,7 +34,11 @@ DEFAULT_ALLOWED_NAMESPACE = "devcontainers"
 MAX_TIMESTAMP_SKEW_SECONDS = 300
 DEFAULT_MAX_NONCES = 4096
 DEFAULT_TOKEN_CACHE_TTL_S = 60.0
+DEFAULT_TOKEN_NEGATIVE_TTL_S = 10.0
 DEFAULT_TOKEN_CACHE_MAX_ENTRIES = 256
+DEFAULT_TOKENREVIEW_MAX_PER_S = 10.0
+_SA_PEER_RE = re.compile(r"^sa-([a-z0-9][a-z0-9-]{0,59})$")
+_JWT_SEG_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
 def resolve_secrets_path(
@@ -365,54 +371,122 @@ def service_account_to_peer_name(
     *,
     allowed_namespace: str = DEFAULT_ALLOWED_NAMESPACE,
 ) -> str | None:
-    """Map `system:serviceaccount:<ns>:<sa>` strictly within `allowed_namespace` to `ws-<name>`."""
+    """Map `system:serviceaccount:<ns>:sa-<name>` strictly within `allowed_namespace` to `ws-<name>`.
+
+    Rejects `default`, controller SAs, `ws-*`, and `sa-ws-*` to prevent identity collisions.
+    """
     parts = str(username or "").strip().split(":")
     if len(parts) != 4 or parts[0] != "system" or parts[1] != "serviceaccount":
         return None
     ns, sa_name = parts[2].strip().lower(), parts[3].strip().lower()
     if not ns or not sa_name or ns != allowed_namespace.strip().lower():
         return None
-    if sa_name.startswith("sa-"):
-        sa_name = sa_name[3:]
-    if not sa_name:
+    match = _SA_PEER_RE.fullmatch(sa_name)
+    if not match:
         return None
-    return sa_name if sa_name.startswith("ws-") else f"ws-{sa_name}"
+    suffix = match.group(1)
+    if suffix.startswith("ws-"):
+        return None
+    return f"ws-{suffix}"
+
+
+def _jwt_precheck(token: str, *, now_epoch: float | None = None) -> tuple[bool, float | None]:
+    """Untrusted structural + `exp` pre-check before hitting the K8s `TokenReview` API.
+
+    Returns `(looks_valid, remaining_ttl_seconds_or_none)`. Never replaces server verification.
+    """
+    if not token or len(token) > 4096:
+        return False, None
+    segments = token.split(".")
+    if len(segments) != 3 or not all(_JWT_SEG_RE.fullmatch(s) for s in segments):
+        return False, None
+    try:
+        payload_b64 = segments[1] + "=" * (-len(segments[1]) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(payload_b64.encode("ascii")).decode("utf-8"))
+    except Exception:
+        return False, None
+    if not isinstance(payload, dict):
+        return False, None
+    exp = payload.get("exp")
+    if exp is not None:
+        if not isinstance(exp, (int, float)):
+            return False, None
+        cur_epoch = time.time() if now_epoch is None else now_epoch
+        remaining = float(exp) - cur_epoch
+        if remaining <= 0:
+            return False, None
+        return True, remaining
+    return True, None
 
 
 class TokenReviewCache:
-    """Thread-safe bounded cache mapping `sha256(token)` -> `(peer_name, expires_at_monotonic)`."""
+    """Bounded positive/negative cache and rate limiter for `TokenReview` API calls."""
 
     def __init__(
         self,
         *,
         ttl_s: float = DEFAULT_TOKEN_CACHE_TTL_S,
+        negative_ttl_s: float = DEFAULT_TOKEN_NEGATIVE_TTL_S,
         max_entries: int = DEFAULT_TOKEN_CACHE_MAX_ENTRIES,
+        max_reviews_per_s: float = DEFAULT_TOKENREVIEW_MAX_PER_S,
     ) -> None:
         self.ttl_s = ttl_s
+        self.negative_ttl_s = negative_ttl_s
         self.max_entries = max_entries
-        self._entries: dict[str, tuple[str, float]] = {}
+        self.max_reviews_per_s = max(1.0, float(max_reviews_per_s))
+        self._entries: dict[str, tuple[str | None, float]] = {}
+        self._review_timestamps: list[float] = []
         self._lock = threading.Lock()
 
     @staticmethod
     def _digest(token: str) -> str:
         return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
-    def get(self, token: str, *, now: float | None = None) -> str | None:
+    def lookup(self, token: str, *, now: float | None = None) -> tuple[bool, str | None]:
+        """Return `(hit, peer_name_or_none)` where `hit=True, peer_name=None` is a negative hit."""
         cur = time.monotonic() if now is None else now
         key = self._digest(token)
         with self._lock:
             item = self._entries.get(key)
             if item is None:
-                return None
+                return False, None
             peer_name, expires_at = item
             if cur >= expires_at:
                 self._entries.pop(key, None)
-                return None
-            return peer_name
+                return False, None
+            return True, peer_name
 
-    def put(self, token: str, peer_name: str, *, now: float | None = None) -> None:
+    def get(self, token: str, *, now: float | None = None) -> str | None:
+        hit, peer = self.lookup(token, now=now)
+        return peer if hit else None
+
+    def put(
+        self,
+        token: str,
+        peer_name: str,
+        *,
+        ttl_cap_s: float | None = None,
+        now: float | None = None,
+    ) -> None:
         cur = time.monotonic() if now is None else now
-        key = self._digest(token)
+        effective_ttl = self.ttl_s if ttl_cap_s is None else min(self.ttl_s, max(1.0, ttl_cap_s))
+        self._store(self._digest(token), peer_name, cur + effective_ttl, cur)
+
+    def put_negative(self, token: str, *, now: float | None = None) -> None:
+        cur = time.monotonic() if now is None else now
+        self._store(self._digest(token), None, cur + self.negative_ttl_s, cur)
+
+    def allow_review(self, *, now: float | None = None) -> bool:
+        cur = time.monotonic() if now is None else now
+        cutoff = cur - 1.0
+        with self._lock:
+            self._review_timestamps = [t for t in self._review_timestamps if t > cutoff]
+            if len(self._review_timestamps) >= self.max_reviews_per_s:
+                return False
+            self._review_timestamps.append(cur)
+            return True
+
+    def _store(self, key: str, value: str | None, expires_at: float, cur: float) -> None:
         with self._lock:
             if len(self._entries) >= self.max_entries:
                 expired = [k for k, (_p, exp) in self._entries.items() if cur >= exp]
@@ -421,7 +495,7 @@ class TokenReviewCache:
             if len(self._entries) >= self.max_entries:
                 oldest = min(self._entries.items(), key=lambda kv: kv[1][1])[0]
                 self._entries.pop(oldest, None)
-            self._entries[key] = (peer_name, cur + self.ttl_s)
+            self._entries[key] = (value, expires_at)
 
 
 def call_k8s_tokenreview(
@@ -478,6 +552,7 @@ def verify_k8s_auth_headers(
     token_cache: TokenReviewCache | None = None,
     tokenreview_fn: Callable[..., dict[str, Any]] | None = None,
     env: Mapping[str, str] | None = None,
+    skip_jwt_precheck: bool = False,
 ) -> tuple[bool, str, str]:
     """Authenticate an inbound request via kubelet-projected ServiceAccount JWT + `TokenReview`.
 
@@ -488,21 +563,42 @@ def verify_k8s_auth_headers(
     if not authz.lower().startswith("bearer "):
         return False, "missing_bearer_token", ""
     token = authz[7:].strip()
-    if not token or len(token) > 8192:
+    if not token or len(token) > 4096:
         return False, "invalid_bearer_token", ""
 
-    verified_peer: str | None = token_cache.get(token) if token_cache is not None else None
+    remaining_ttl: float | None = None
+    if not skip_jwt_precheck:
+        looks_valid, remaining_ttl = _jwt_precheck(token)
+        if not looks_valid:
+            return False, "invalid_jwt_format_or_expired", ""
+
+    verified_peer: str | None = None
+    if token_cache is not None:
+        hit, cached_peer = token_cache.lookup(token)
+        if hit:
+            if cached_peer is None:
+                return False, "token_not_authenticated", ""
+            verified_peer = cached_peer
+
     if verified_peer is None:
+        if token_cache is not None and not token_cache.allow_review():
+            return False, "tokenreview_rate_limited", ""
         reviewer = tokenreview_fn or call_k8s_tokenreview
         try:
             review = reviewer(token, audience=expected_audience, env=env)
         except Exception:
+            if token_cache is not None:
+                token_cache.put_negative(token)
             return False, "tokenreview_error", ""
         status = review.get("status") if isinstance(review, dict) else None
         if not isinstance(status, dict) or status.get("authenticated") is not True:
+            if token_cache is not None:
+                token_cache.put_negative(token)
             return False, "token_not_authenticated", ""
         audiences = status.get("audiences") or []
         if expected_audience and expected_audience not in audiences:
+            if token_cache is not None:
+                token_cache.put_negative(token)
             return False, "invalid_token_audience", ""
         user = status.get("user") if isinstance(status.get("user"), dict) else {}
         username = str(user.get("username") or "")
@@ -510,9 +606,11 @@ def verify_k8s_auth_headers(
             username, allowed_namespace=allowed_namespace
         )
         if not verified_peer:
+            if token_cache is not None:
+                token_cache.put_negative(token)
             return False, "unauthorized_service_account", ""
         if token_cache is not None:
-            token_cache.put(token, verified_peer)
+            token_cache.put(token, verified_peer, ttl_cap_s=remaining_ttl)
 
     claimed_peer = lowered.get("x-mesh-peer", "").strip().lower()
     if claimed_peer and claimed_peer != verified_peer:

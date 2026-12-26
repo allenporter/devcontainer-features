@@ -336,14 +336,18 @@ def dispatch_tool(
         max_hops = max(1, min(int(args.get("max_hops", 3) or 3), 6))
         hop_count = max(0, int(args.get("hop_count", 0) or 0))
 
-        # Propagate hop budget monotonically when chaining from an inbound mesh task
+        # Propagate hop budget monotonically when chaining from an inbound mesh task.
+        # Auto-lookup by `caller_conversation_id` ensures hop budgets propagate even if the LLM omits `parent_task_id`.
         parent_task_id = str(args.get("parent_task_id") or "").strip()
+        parent = None
         if parent_task_id:
             parent_task_id = validate_task_id(parent_task_id)
             parent = db.get_task(parent_task_id)
-            if parent is not None:
-                hop_count = max(hop_count, int(parent.get("hop_count", 0)))
-                max_hops = min(max_hops, int(parent.get("max_hops", max_hops)))
+        if parent is None and caller_conv_id:
+            parent = db.find_inbound_by_conversation(caller_conv_id)
+        if parent is not None:
+            hop_count = max(hop_count, int(parent.get("hop_count", 0)))
+            max_hops = min(max_hops, int(parent.get("max_hops", max_hops)))
 
         if hop_count >= max_hops:
             raise ValueError(

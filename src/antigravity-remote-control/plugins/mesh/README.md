@@ -30,6 +30,7 @@ Self-contained, zero-dependency Antigravity plugin enabling authenticated agent-
 - `server/mesh_mcp.py`: Stdio MCP server (`mesh_peers`, invoked portably via `${PLUGIN_ROOT}`) exposing `peer_list`, `peer_delegate`, `peer_send`, `peer_status`, and `peer_reply`.
 - `scripts/render_sidecar.py`: Idempotent boot-time `sidecar.json` generator discovering `/workspaces/*` repos and merging optional `/workspaces/.persistent/mesh-grants.json` overrides without clobbering UI approvals across restarts.
 - `skills/mesh/SKILL.md`: Agent playbook for discovery, sync/async delegation, and callback handling.
+- `SECURITY.md`: Threat model, trust boundaries, `ws-platform` (`cluster-admin`) assumptions, and `mesh-grants.json` policy guidance.
 - `PLATFORM_HANDOFF.md`: Turnkey `ws-platform` (`devcontainer-features` + `k8s-gitops`) packaging and Flux manifest specification.
 
 ## Rolling Out to Sibling `ws-*` Devcontainers
