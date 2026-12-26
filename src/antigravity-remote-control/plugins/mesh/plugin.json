@@ -1,0 +1,12 @@
+{
+  "name": "mesh",
+  "displayName": "AGY Peer Mesh",
+  "version": "0.2.1",
+  "description": "Authenticated inter-container peer mesh for discovering and delegating tasks across sibling ws-* Antigravity devcontainers over Kubernetes HTTP with A2A Agent Cards and reactive callbacks.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "List all sibling devcontainer peers on the mesh and show which are online",
+    "Ask ws-home-assistant to summarize open local changes and branch status",
+    "Check status of recent inter-container mesh delegations"
+  ]
+}
