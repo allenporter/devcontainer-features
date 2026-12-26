@@ -53,7 +53,7 @@ def normalize_peer_name(raw: str) -> str:
 
 
 def detect_self_peer_name(env: Mapping[str, str] | None = None) -> str:
-    """Detect this devcontainer's canonical peer name (e.g. `ws-personal`)."""
+    """Detect this devcontainer's canonical peer name (e.g. `ws-app`)."""
     src = env if env is not None else os.environ
     explicit = str(src.get("MESH_PEER_NAME") or "").strip()
     if explicit:

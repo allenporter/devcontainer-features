@@ -628,9 +628,14 @@ class MeshLoopbackEndToEndTests(unittest.TestCase):
                 followup_reply_text="mypy passed with 0 errors.",
             )
 
-            env_a_holder: dict[str, str] = {"MESH_PEER_NAME": "ws-personal", "MESH_SHARED_SECRET": secret}
+            env_a_holder: dict[str, str] = {
+                "MESH_PEER_NAME": "ws-personal",
+                "MESH_AUTH_MODE": "hmac",
+                "MESH_SHARED_SECRET": secret,
+            }
             env_b_holder: dict[str, str] = {
                 "MESH_PEER_NAME": "ws-home-assistant",
+                "MESH_AUTH_MODE": "hmac",
                 "MESH_SHARED_SECRET": secret,
             }
 
@@ -664,6 +669,7 @@ class MeshLoopbackEndToEndTests(unittest.TestCase):
             # Wire mutual peer registries now that ephemeral ports are known
             daemon_a._env = {
                 "MESH_PEER_NAME": "ws-personal",
+                "MESH_AUTH_MODE": "hmac",
                 "MESH_PORT": str(port_a),
                 "MESH_SELF_URL": f"http://127.0.0.1:{port_a}",
                 "MESH_SHARED_SECRET": secret,
@@ -671,6 +677,7 @@ class MeshLoopbackEndToEndTests(unittest.TestCase):
             }
             daemon_b._env = {
                 "MESH_PEER_NAME": "ws-home-assistant",
+                "MESH_AUTH_MODE": "hmac",
                 "MESH_PORT": str(port_b),
                 "MESH_SELF_URL": f"http://127.0.0.1:{port_b}",
                 "MESH_SHARED_SECRET": secret,
