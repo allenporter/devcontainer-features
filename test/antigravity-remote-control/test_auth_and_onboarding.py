@@ -127,7 +127,7 @@ class _FakeLanguageServer:
 class FeatureScriptTests(unittest.TestCase):
     def test_feature_version_and_shell_syntax(self):
         meta = json.loads(FEATURE_JSON.read_text(encoding="utf-8"))
-        self.assertEqual(meta["version"], "1.9.6")
+        self.assertEqual(meta["version"], "1.10.0")
         with tempfile.TemporaryDirectory() as tmp:
             for target in [
                 "/usr/local/bin/agy-upgrade",

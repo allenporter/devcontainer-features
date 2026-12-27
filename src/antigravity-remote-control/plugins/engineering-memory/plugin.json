@@ -1,0 +1,12 @@
+{
+  "name": "engineering-memory",
+  "displayName": "AGY Engineering Memory",
+  "version": "0.1.0",
+  "description": "Zero-daemon stdlib-only engineering memory (DOMAIN.md + SIM/GUARD sim.json) and evidence-gated Builder Sleep-Time brief generator.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Show engineering memory status and full SIM ledger",
+    "Run evidence-gated sleep-brief and triage any friction into DOMAIN.md or a Draft PR",
+    "Record or verify a harness improvement attempt in sim.json"
+  ]
+}

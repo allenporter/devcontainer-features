@@ -288,6 +288,65 @@ def build_self_callback_url(
     return f"http://{self_name}.{dns_suffix}:{resolved_port}"
 
 
+def _read_engineering_memory_summary(memory_dir: Path) -> dict[str, Any] | None:
+    """Read compact zero-LLM-cost engineering-memory telemetry when `memory_dir` exists."""
+    if not memory_dir.is_dir():
+        return None
+
+    domain_md_bytes = 0
+    domain_path = memory_dir / "DOMAIN.md"
+    if domain_path.is_file():
+        try:
+            domain_md_bytes = len(domain_path.read_text(encoding="utf-8").encode("utf-8"))
+        except OSError:
+            domain_md_bytes = 0
+
+    sim_problems = 0
+    pending_verifications = 0
+    graduation_candidates = 0
+    sim_path = memory_dir / "sim.json"
+    if sim_path.is_file():
+        try:
+            sim_data = json.loads(sim_path.read_text(encoding="utf-8"))
+            if isinstance(sim_data, dict):
+                problems = sim_data.get("problems") or []
+                if isinstance(problems, list):
+                    sim_problems = len(problems)
+                    for prob in problems:
+                        if not isinstance(prob, dict):
+                            continue
+                        if bool(prob.get("graduation_candidate")) or prob.get("scope") == "template":
+                            graduation_candidates += 1
+                        for att in prob.get("attempts") or []:
+                            if (
+                                isinstance(att, dict)
+                                and isinstance(att.get("observed"), dict)
+                                and att["observed"].get("status") == "pending"
+                            ):
+                                pending_verifications += 1
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    last_sleep_at = ""
+    cursor_path = memory_dir / "sleep-cursor.json"
+    if cursor_path.is_file():
+        try:
+            cursor_data = json.loads(cursor_path.read_text(encoding="utf-8"))
+            if isinstance(cursor_data, dict):
+                last_sleep_at = str(cursor_data.get("last_sleep_at") or "")
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    return {
+        "domain_md_bytes": domain_md_bytes,
+        "domain_md_budget": 4096,
+        "sim_problems": sim_problems,
+        "pending_verifications": pending_verifications,
+        "graduation_candidates": graduation_candidates,
+        "last_sleep_at": last_sleep_at,
+    }
+
+
 def build_agent_card(
     *,
     peer_name: str,
@@ -295,6 +354,7 @@ def build_agent_card(
     port: int = DEFAULT_MESH_PORT,
     workspaces_root: Path | None = None,
     skills_roots: list[Path] | None = None,
+    memory_dir: Path | None = None,
     active_tasks: int = 0,
     total_tasks: int = 0,
     description: str = "",
@@ -336,7 +396,7 @@ def build_agent_card(
         except OSError:
             continue
 
-    return {
+    card: dict[str, Any] = {
         "schema": "agy-mesh/v1",
         "name": peer_name,
         "version": version,
@@ -355,6 +415,15 @@ def build_agent_card(
         "active_tasks": active_tasks,
         "total_tasks": total_tasks,
     }
+    resolved_mem_dir = (
+        memory_dir
+        if memory_dir is not None
+        else (ws_root / ".persistent" / "engineering-memory")
+    )
+    eng_mem = _read_engineering_memory_summary(resolved_mem_dir)
+    if eng_mem is not None:
+        card["engineering_memory"] = eng_mem
+    return card
 
 
 def validate_peer_name(name: str) -> str:

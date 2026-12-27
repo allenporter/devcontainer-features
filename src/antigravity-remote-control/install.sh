@@ -384,6 +384,18 @@ chmod 755 \
   /usr/local/share/antigravity/plugins/mesh/sidecars/daemon/daemon.py \
   /usr/local/share/antigravity/plugins/mesh/scripts/render_sidecar.py
 
+# 4b2. Install canonical AGY Engineering Memory plugin & agy-memory CLI (fail closed if missing)
+if [ ! -d "${SCRIPT_DIR}/plugins/engineering-memory" ]; then
+    echo "Error: vendored AGY Engineering Memory plugin not found at ${SCRIPT_DIR}/plugins/engineering-memory" >&2
+    exit 1
+fi
+echo "Installing AGY Engineering Memory plugin from ${SCRIPT_DIR}/plugins/engineering-memory to /usr/local/share/antigravity/plugins/engineering-memory..."
+mkdir -p /usr/local/share/antigravity/plugins/engineering-memory
+cp -a "${SCRIPT_DIR}/plugins/engineering-memory/." /usr/local/share/antigravity/plugins/engineering-memory/
+chmod -R a+rX /usr/local/share/antigravity/plugins/engineering-memory
+chmod 755 /usr/local/share/antigravity/plugins/engineering-memory/bin/agy-memory
+ln -sfn /usr/local/share/antigravity/plugins/engineering-memory/bin/agy-memory /usr/local/bin/agy-memory
+
 # 4c. Install headless xdg-open OAuth URL capture handler
 cat << 'EOF' > /usr/local/bin/xdg-open
 #!/bin/bash
@@ -587,6 +599,30 @@ if [ -d "${MESH_IMAGE_DIR}" ] && [ ! -L "${MESH_RUNTIME_DIR}" ]; then
         --plugin-dir "${MESH_RUNTIME_DIR}" \
         --workspaces-root /workspaces \
         --grants-file /workspaces/.persistent/mesh-grants.json >/dev/null 2>&1 || true
+fi
+
+# Reconcile canonical AGY Engineering Memory plugin unless ~/.gemini/config/plugins/engineering-memory is a dev symlink
+ENGMEM_IMAGE_DIR="${AGY_ENGMEM_IMAGE_DIR:-/usr/local/share/antigravity/plugins/engineering-memory}"
+ENGMEM_RUNTIME_DIR="${HOME}/.gemini/config/plugins/engineering-memory"
+if [ -d "${ENGMEM_IMAGE_DIR}" ] && [ ! -L "${ENGMEM_RUNTIME_DIR}" ]; then
+    mkdir -p "${ENGMEM_RUNTIME_DIR}"
+    for item in plugin.json README.md assets bin lib skills; do
+        if [ -e "${ENGMEM_IMAGE_DIR}/${item}" ] && [ ! -L "${ENGMEM_RUNTIME_DIR}/${item}" ]; then
+            rm -rf "${ENGMEM_RUNTIME_DIR:?}/${item}"
+            cp -a "${ENGMEM_IMAGE_DIR}/${item}" "${ENGMEM_RUNTIME_DIR}/${item}"
+        fi
+    done
+    chmod 755 "${ENGMEM_RUNTIME_DIR}/bin/agy-memory" 2>/dev/null || true
+fi
+
+# Idempotently initialize /workspaces/.persistent/engineering-memory (DOMAIN.md, sim.json) without clobbering
+ENGMEM_STATE_DIR="${AGY_MEMORY_DIR:-/workspaces/.persistent/engineering-memory}"
+if [ -n "${AGY_MEMORY_DIR:-}" ] || [ -d "/workspaces/.persistent" ] || [ -w "/workspaces" ]; then
+    if [ -x "${ENGMEM_RUNTIME_DIR}/bin/agy-memory" ]; then
+        python3 "${ENGMEM_RUNTIME_DIR}/bin/agy-memory" init --dir "${ENGMEM_STATE_DIR}" >/dev/null 2>&1 || true
+    elif [ -x /usr/local/bin/agy-memory ]; then
+        /usr/local/bin/agy-memory init --dir "${ENGMEM_STATE_DIR}" >/dev/null 2>&1 || true
+    fi
 fi
 
 # Graceful termination of old language_server to cleanly flush SQLite databases

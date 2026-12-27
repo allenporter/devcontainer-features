@@ -1,0 +1,390 @@
+#!/usr/bin/env python3
+"""Zero-daemon stdlib-only CLI for AGY Engineering Memory (`DOMAIN.md`, `sim.json`, `sleep-brief`)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+import sys
+from typing import Any
+
+_PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+if str(_PLUGIN_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PLUGIN_ROOT))
+
+from lib.domain import DomainBudgetError, domain_set, domain_show  # noqa: E402
+from lib.sim import (  # noqa: E402
+    VALID_PROBLEM_STATUSES,
+    VALID_SCOPES,
+    load_sim,
+    sim_alias,
+    sim_record,
+    sim_show,
+    sim_verify,
+    summarize_sim,
+)
+from lib.sleep import MAX_BRIEF_BYTES, load_cursor, sleep_brief, sleep_commit  # noqa: E402
+from lib.storage import init_memory_dir, resolve_memory_dir  # noqa: E402
+
+
+def _print_json(data: Any) -> None:
+    print(json.dumps(data, indent=2))
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    res = init_memory_dir(args.dir)
+    if args.json:
+        _print_json(res)
+    else:
+        created = ", ".join(res["created"]) if res["created"] else "none (already initialized)"
+        print(f"Initialized engineering-memory at {res['memory_dir']} (created: {created})")
+    return 0
+
+
+def _cmd_status(args: argparse.Namespace) -> int:
+    mem_dir = resolve_memory_dir(args.dir)
+    dom = domain_show(mem_dir)
+    _, sim_data = load_sim(mem_dir)
+    sim_summary = summarize_sim(sim_data)
+    _, cursor = load_cursor(mem_dir)
+
+    payload = {
+        "memory_dir": str(mem_dir),
+        "initialized": mem_dir.is_dir(),
+        "domain_md_bytes": dom["bytes"],
+        "domain_md_budget": dom["budget"],
+        "domain_md_remaining": dom["remaining_bytes"],
+        "domain_sections": dom["sections"],
+        **sim_summary,
+        "last_sleep_at": cursor.get("last_sleep_at", ""),
+    }
+    if args.json:
+        _print_json(payload)
+    else:
+        print(f"Engineering Memory: {mem_dir}")
+        print(
+            f"  DOMAIN.md : {dom['bytes']}/{dom['budget']} bytes "
+            f"({len(dom['sections'])} sections)"
+        )
+        print(
+            f"  SIM Ledger: {sim_summary['sim_problems']} problems "
+            f"(active={sim_summary['status_counts']['active']}, "
+            f"monitoring={sim_summary['status_counts']['monitoring']}, "
+            f"resolved={sim_summary['status_counts']['resolved']}), "
+            f"pending={sim_summary['pending_verifications']}, "
+            f"regressed={sim_summary['regressed_items']}, "
+            f"graduation_candidates={sim_summary['graduation_candidates']} "
+            f"{sim_summary['graduation_candidate_ids']}"
+        )
+        print(f"  Last Sleep: {payload['last_sleep_at'] or 'never'}")
+    return 0
+
+
+def _cmd_domain_show(args: argparse.Namespace) -> int:
+    res = domain_show(args.dir)
+    if args.json:
+        _print_json(res)
+    else:
+        print(f"# Path: {res['path']} ({res['bytes']}/{res['budget']} bytes)\n")
+        print(res["content"], end="")
+    return 0
+
+
+def _cmd_domain_set(args: argparse.Namespace) -> int:
+    if args.delete:
+        content = ""
+    elif args.content_file:
+        content = Path(args.content_file).read_text(encoding="utf-8")
+    elif args.stdin:
+        content = sys.stdin.read()
+    elif args.content is not None:
+        content = args.content
+    else:
+        raise ValueError("Provide --content, --content-file, --stdin, or --delete")
+
+    res = domain_set(
+        section=args.section,
+        content=content,
+        iff=args.iff,
+        delete=args.delete,
+        memory_dir=args.dir,
+    )
+    if args.json:
+        _print_json(res)
+    else:
+        print(
+            f"DOMAIN.md {res['action']} section '{res['section']}' "
+            f"({res['bytes']}/{res['budget']} bytes, {res['remaining_bytes']} remaining)"
+        )
+    return 0
+
+
+def _cmd_sim_show(args: argparse.Namespace) -> int:
+    res = sim_show(
+        problem=args.problem,
+        status=args.status,
+        graduation_candidates_only=args.graduation_candidates,
+        memory_dir=args.dir,
+    )
+    if args.json:
+        _print_json(res)
+        return 0
+
+    problems = res["problems"]
+    print(f"SIM Ledger: {res['path']} ({len(problems)} problems)")
+    if res["aliases"]:
+        print(f"Aliases: {len(res['aliases'])} mapped")
+    for p in problems:
+        flags = []
+        if p.get("graduation_candidate") or p.get("scope") == "template":
+            flags.append("GRADUATION_CANDIDATE")
+        flag_str = f" [{', '.join(flags)}]" if flags else ""
+        print(
+            f"\n[{p['id']}] ({p.get('scope', 'repo')}, {p.get('status', 'active')}){flag_str} "
+            f"{p.get('name', '')} (opened {p.get('opened', '')})"
+        )
+        pinned = p.get("pinned_invariants") or []
+        if pinned:
+            print(f"  Pinned invariants: {pinned}")
+        for att in p.get("attempts") or []:
+            obs = att.get("observed") or {}
+            obs_status = obs.get("status", "pending")
+            print(f"  #{att['seq']} [{att.get('date', '')}] ({obs_status}) {att.get('what', '')}")
+            if obs.get("regressed"):
+                print(f"     ! REGRESSED (P1): {obs['regressed']}")
+            if obs.get("missed"):
+                print(f"     - missed: {obs['missed']}")
+            if obs.get("verified"):
+                print(f"     + verified: {obs['verified']}")
+    return 0
+
+
+def _cmd_sim_record(args: argparse.Namespace) -> int:
+    res = sim_record(
+        problem=args.problem,
+        what=args.what,
+        scope=args.scope,
+        files=args.file,
+        commit=args.commit,
+        model=args.model,
+        integrations=args.integration,
+        predicted=args.predicted,
+        aliases=args.alias,
+        graduation_candidate=args.graduation_candidate,
+        status=args.status,
+        memory_dir=args.dir,
+    )
+    if args.json:
+        _print_json(res)
+    else:
+        verb = "Opened" if res["created_problem"] else "Updated"
+        print(f"{verb} {res['problem_id']} attempt #{res['attempt_seq']}: {res['problem_name']}")
+    return 0
+
+
+def _cmd_sim_verify(args: argparse.Namespace) -> int:
+    res = sim_verify(
+        problem=args.problem,
+        seq=args.seq,
+        status=args.status,
+        check_cmd=args.check_cmd,
+        retries_before=args.retries_before,
+        retries_after=args.retries_after,
+        verified=args.verified,
+        missed=args.missed,
+        regressed=args.regressed,
+        notes=args.notes,
+        problem_status=args.problem_status,
+        graduation_candidate=args.graduation_candidate,
+        memory_dir=args.dir,
+    )
+    if args.json:
+        _print_json(res)
+    else:
+        obs = res["observed"]
+        print(f"Verified {res['problem_id']}#{res['attempt_seq']} -> {obs['status']}")
+        if res["pinning_blocked_reason"]:
+            print(f"  ! {res['pinning_blocked_reason']}")
+        if res["newly_pinned"]:
+            print(f"  + Pinned invariants: {res['newly_pinned']}")
+        if res["unpinned"]:
+            print(f"  - Unpinned due to regression: {res['unpinned']}")
+    return 0
+
+
+def _cmd_sim_alias(args: argparse.Namespace) -> int:
+    res = sim_alias(
+        alias=args.alias,
+        problem=args.problem,
+        merge_from=args.merge_from,
+        memory_dir=args.dir,
+    )
+    if args.json:
+        _print_json(res)
+    else:
+        extra = f" (merged {res['merged_attempts']} attempts)" if res["merged_attempts"] else ""
+        print(f"Mapped alias '{res['alias']}' -> {res['problem_id']}{extra}")
+    return 0
+
+
+def _cmd_sleep_brief(args: argparse.Namespace) -> int:
+    res = sleep_brief(
+        memory_dir=args.dir,
+        brain_dir=args.brain_dir,
+        check_prs=args.check_prs,
+        repo=args.repo,
+        advance_cursor=args.advance_cursor,
+        max_bytes=args.max_bytes,
+    )
+    if args.json:
+        _print_json(res)
+    else:
+        print(res["brief"])
+    return 0
+
+
+def _cmd_sleep_commit(args: argparse.Namespace) -> int:
+    res = sleep_commit(
+        memory_dir=args.dir,
+        brain_dir=args.brain_dir,
+        check_prs=args.check_prs,
+        repo=args.repo,
+    )
+    if args.json:
+        _print_json(res)
+    else:
+        print(
+            f"Committed sleep cursor at {res['last_sleep_at']} "
+            f"({res['tracked_transcripts']} transcripts tracked)"
+        )
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "--dir",
+        default=argparse.SUPPRESS,
+        help="Engineering memory directory (default $AGY_MEMORY_DIR or /workspaces/.persistent/engineering-memory)",
+    )
+    common.add_argument(
+        "--json",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Output machine-readable JSON",
+    )
+
+    parser = argparse.ArgumentParser(
+        prog="agy-memory",
+        description="Zero-daemon engineering memory (DOMAIN.md + SIM/GUARD sim.json + Builder Sleep-Time)",
+    )
+    parser.add_argument("--dir", default=None, help="Engineering memory directory")
+    parser.add_argument("--json", action="store_true", default=False, help="Output JSON")
+
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_init = sub.add_parser("init", parents=[common], help="Idempotently initialize memory dir")
+    p_init.set_defaults(func=_cmd_init)
+
+    p_status = sub.add_parser("status", parents=[common], help="Show DOMAIN.md and SIM ledger status")
+    p_status.set_defaults(func=_cmd_status)
+
+    p_dshow = sub.add_parser("domain-show", parents=[common], help="Show DOMAIN.md and byte budget")
+    p_dshow.set_defaults(func=_cmd_domain_show)
+
+    p_dset = sub.add_parser("domain-set", parents=[common], help="Replace/add/delete a DOMAIN.md section")
+    p_dset.add_argument("--section", required=True, help="Target ## Section heading")
+    p_dset.add_argument("--content", default=None, help="New section body text")
+    p_dset.add_argument("--content-file", default=None, help="Read section body from file")
+    p_dset.add_argument("--stdin", action="store_true", help="Read section body from stdin")
+    p_dset.add_argument("--iff", default=None, help="Narrow [iff <condition>] trigger tag")
+    p_dset.add_argument("--delete", action="store_true", help="Delete the named section")
+    p_dset.set_defaults(func=_cmd_domain_set)
+
+    p_sshow = sub.add_parser("sim-show", parents=[common], help="Read full SIM ledger")
+    p_sshow.add_argument("--problem", default=None, help="Filter by problem ID, alias, or name")
+    p_sshow.add_argument("--status", choices=VALID_PROBLEM_STATUSES, default=None)
+    p_sshow.add_argument("--graduation-candidates", action="store_true", help="Show graduation candidates only")
+    p_sshow.set_defaults(func=_cmd_sim_show)
+
+    p_srec = sub.add_parser("sim-record", parents=[common], help="Record a SIM improvement attempt")
+    p_srec.add_argument("--problem", required=True, help="Problem ID (P1), alias, or hypothesis name")
+    p_srec.add_argument("--what", required=True, help="Concise edit summary and rationale")
+    p_srec.add_argument("--scope", choices=VALID_SCOPES, default="repo")
+    p_srec.add_argument("--file", action="append", default=[])
+    p_srec.add_argument("--commit", default="")
+    p_srec.add_argument("--model", default="")
+    p_srec.add_argument("--integration", action="append", default=[])
+    p_srec.add_argument("--predicted", action="append", default=[])
+    p_srec.add_argument("--alias", action="append", default=[])
+    p_srec.add_argument("--graduation-candidate", action=argparse.BooleanOptionalAction, default=None)
+    p_srec.add_argument("--status", choices=VALID_PROBLEM_STATUSES, default=None)
+    p_srec.set_defaults(func=_cmd_sim_record)
+
+    p_sver = sub.add_parser("sim-verify", parents=[common], help="GUARD verification for an attempt")
+    p_sver.add_argument("--problem", required=True, help="Problem ID, alias, or name")
+    p_sver.add_argument("--seq", type=int, default=None, help="Attempt sequence number (defaults to latest pending)")
+    p_sver.add_argument("--status", choices=("verified", "partial", "missed", "reverted"), default=None)
+    p_sver.add_argument("--check-cmd", default=None, help="Layer-1 deterministic verification command")
+    p_sver.add_argument("--retries-before", type=int, default=None)
+    p_sver.add_argument("--retries-after", type=int, default=None)
+    p_sver.add_argument("--verified", action="append", default=[])
+    p_sver.add_argument("--missed", action="append", default=[])
+    p_sver.add_argument("--regressed", action="append", default=[])
+    p_sver.add_argument("--notes", default="")
+    p_sver.add_argument("--problem-status", choices=VALID_PROBLEM_STATUSES, default=None)
+    p_sver.add_argument("--graduation-candidate", action=argparse.BooleanOptionalAction, default=None)
+    p_sver.set_defaults(func=_cmd_sim_verify)
+
+    p_salias = sub.add_parser("sim-alias", parents=[common], help="Map an alias or merge problems")
+    p_salias.add_argument("--alias", required=True, help="Alias text to map")
+    p_salias.add_argument("--problem", required=True, help="Canonical problem ID or name")
+    p_salias.add_argument("--merge-from", default=None, help="Optional duplicate problem ID to merge into canonical")
+    p_salias.set_defaults(func=_cmd_sim_alias)
+
+    p_sbrief = sub.add_parser("sleep-brief", parents=[common], help="Evidence-gated Builder Sleep-Time brief")
+    p_sbrief.add_argument("--brain-dir", default=None, help="Override Antigravity brain/ directory")
+    p_sbrief.add_argument("--check-prs", action="store_true", help="Also inspect recent gh PR update timestamps")
+    p_sbrief.add_argument("--repo", default=None, help="Optional OWNER/REPO for --check-prs")
+    p_sbrief.add_argument("--advance-cursor", action="store_true", help="Advance sleep-cursor.json immediately")
+    p_sbrief.add_argument("--max-bytes", type=int, default=MAX_BRIEF_BYTES, help="Max brief byte budget (<12 KB)")
+    p_sbrief.set_defaults(func=_cmd_sleep_brief)
+
+    p_scommit = sub.add_parser("sleep-commit", parents=[common], help="Advance sleep-cursor.json after successful sleep-time")
+    p_scommit.add_argument("--brain-dir", default=None, help="Override Antigravity brain/ directory")
+    p_scommit.add_argument("--check-prs", action="store_true", help="Include gh PR timestamps when committing cursor")
+    p_scommit.add_argument("--repo", default=None, help="Optional OWNER/REPO for --check-prs")
+    p_scommit.set_defaults(func=_cmd_sleep_commit)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return int(args.func(args))
+    except DomainBudgetError as exc:
+        if getattr(args, "json", False):
+            _print_json(
+                {
+                    "error": str(exc),
+                    "proposed_bytes": exc.proposed_bytes,
+                    "budget": exc.budget,
+                    "sections": exc.sections,
+                }
+            )
+        else:
+            print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    except ValueError as exc:
+        if getattr(args, "json", False):
+            _print_json({"error": str(exc)})
+        else:
+            print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

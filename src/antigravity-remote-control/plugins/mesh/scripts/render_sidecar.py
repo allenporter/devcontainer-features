@@ -43,6 +43,7 @@ BUILDER_COMMAND_GRANTS: tuple[str, ...] = (
     "command(uv run pytest)",
     "command(ruff)",
     "command(mypy)",
+    "command(agy-memory)",
 )
 
 
