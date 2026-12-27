@@ -1,14 +1,15 @@
 #!/bin/bash
 set -e
 
-echo "======================================================="
-echo " Installing Antigravity Remote Control & Hub (v1.9.3)"
-echo "  (Language Server + Native agy CLI + Self-Updater)"
-echo "======================================================="
-
-FEATURE_VERSION="1.9.3"
 # Capture feature directory BEFORE any `cd` calls (devcontainer CLI invokes `./install.sh`)
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+FEATURE_VERSION=$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "${SCRIPT_DIR}/devcontainer-feature.json" | head -n 1)
+FEATURE_VERSION="${FEATURE_VERSION:-0.0.0}"
+
+echo "======================================================="
+echo " Installing Antigravity Remote Control & Hub (v${FEATURE_VERSION})"
+echo "  (Language Server + Native agy CLI + Self-Updater)"
+echo "======================================================="
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update && apt-get install -y --no-install-recommends \
@@ -597,4 +598,4 @@ fi
 EOF
 chmod 755 /usr/local/bin/start-antigravity
 
-echo "Antigravity Remote Control & Hub Feature v1.9.3 installed successfully!"
+echo "Antigravity Remote Control & Hub Feature v${FEATURE_VERSION} installed successfully!"
