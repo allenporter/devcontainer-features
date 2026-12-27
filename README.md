@@ -6,7 +6,7 @@ Repository for custom DevContainer Features published to the internal Zot OCI re
 
 ## 🚀 Available Features
 
-### 1. `antigravity-remote-control` (`v1.9.6`)
+### 1. `antigravity-remote-control` (`v1.10.0`)
 Installs the Google Antigravity `language_server` (extracted from the upstream `.deb`), native `agy` CLI, local `HostBridgeService` (`127.0.0.1:52423`) for UI-triggered updates, `agy-upgrade` for persistent in-place upgrades stored in `/workspaces/.persistent/bin`, headless `xdg-open` OAuth URL capture, and automatic Web Hub onboarding, Remote Control reconciliation, and token synchronization via `start-antigravity`.
 
 #### Usage in `.devcontainer/devcontainer.json`:
