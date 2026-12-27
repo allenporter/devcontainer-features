@@ -1,0 +1,728 @@
+#!/usr/bin/env python3
+"""Remote Web Hub OAuth helper for Antigravity devcontainers.
+
+Discovers the active LanguageServerService login session via `kubectl exec`
+against the container's local HTTP port (no static callback port required), and
+either:
+  - forwards the ephemeral loopback callback port automatically (`loopback`), or
+  - switches the login session to auth-code mode (`auth-code`) via
+    `SwitchLoginToAuthCode` + `SubmitLoginAuthCode` so no port-forward is needed.
+
+Once `HasAuthToken` reports an authenticated session (including `gnome-keyring`
+Web Hub logins in Antigravity v2.43.1+), the helper reconciles onboarding state
+via `JetboxWriteState` when needed.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+from typing import Any
+import urllib.parse
+
+DEFAULT_NAMESPACE = os.environ.get("AGY_NAMESPACE", "devcontainers")
+DEFAULT_CONTAINER = os.environ.get("AGY_CONTAINER", "workspace")
+DEFAULT_HTTP_PORT = int(os.environ.get("AGY_HTTP_PORT", "52424"))
+DEFAULT_CSRF_TOKEN = os.environ.get("AGY_CSRF_TOKEN", "devcontainer-secret")
+SERVICE_PREFIX = "/exa.language_server_pb.LanguageServerService/"
+RPC_NAME_RE = re.compile(r"^[A-Za-z0-9_]+$")
+LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+REMOTE_RPC_SCRIPT = r"""
+import json, sys, urllib.error, urllib.request
+cfg = json.load(sys.stdin)
+url = f"http://127.0.0.1:{int(cfg['port'])}{cfg['prefix']}{cfg['method']}"
+req = urllib.request.Request(
+    url,
+    data=json.dumps(cfg.get("body") or {}).encode("utf-8"),
+    headers={
+        "Content-Type": "application/json",
+        "Connect-Protocol-Version": "1",
+        "x-codeium-csrf-token": cfg["csrf_token"],
+    },
+    method="POST",
+)
+try:
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        raw = resp.read().decode("utf-8", "replace")
+        print(json.dumps({"status": resp.status, "body": raw}))
+except urllib.error.HTTPError as exc:
+    raw = exc.read().decode("utf-8", "replace")
+    print(json.dumps({"status": exc.code, "body": raw}))
+except Exception as exc:
+    print(json.dumps({"status": 0, "error": str(exc)}))
+"""
+
+REMOTE_ONBOARDING_STATUS_SCRIPT = r"""
+import json, os
+home = os.path.expanduser("~")
+pbtxt = os.path.join(home, ".gemini", "antigravity", "antigravity_state.pbtxt")
+cfg_path = os.path.join(home, ".gemini", "config", "config.json")
+need_onboarding = True
+if os.path.isfile(pbtxt):
+    try:
+        with open(pbtxt, "r", encoding="utf-8", errors="ignore") as f:
+            need_onboarding = "AGENT_ONBOARDING_STATE_COMPLETED" not in f.read()
+    except OSError:
+        pass
+need_sandbox_disable = True
+if os.path.isfile(cfg_path):
+    try:
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            us = (json.load(f).get("userSettings") or {})
+            if us.get("permissionPreset") is not None or us.get("enableTerminalSandbox") is not None:
+                need_sandbox_disable = False
+    except (OSError, ValueError):
+        pass
+print(json.dumps({"need_onboarding": need_onboarding, "need_sandbox_disable": need_sandbox_disable}))
+"""
+
+REMOTE_FALLBACK_URL_SCRIPT = r"""
+import os, re
+home = os.path.expanduser("~")
+candidates = [
+    os.path.join(home, ".gemini", "antigravity", "auth.url"),
+    os.path.join(home, ".gemini", "antigravity", "auth_urls.log"),
+    "/tmp/antigravity-auth.url",
+]
+urls = []
+for path in candidates:
+    if not os.path.isfile(path):
+        continue
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            lines = f.read().splitlines()[-20:]
+    except OSError:
+        continue
+    for line in lines:
+        m = re.findall(r"https://[^\s\"']+", line)
+        if m:
+            urls.append(m[-1])
+    if urls:
+        break
+print(urls[-1] if urls else "")
+"""
+
+
+def validate_port(port: int) -> int:
+    if not isinstance(port, int) or port < 1 or port > 65535:
+        raise ValueError(f"Invalid port: {port}")
+    return port
+
+
+def is_safe_https_url(url: str) -> bool:
+    if not url or any(ch in url for ch in ("\r", "\n", "\x00")):
+        return False
+    parsed = urllib.parse.urlparse(url)
+    return parsed.scheme == "https" and bool(parsed.netloc)
+
+
+def extract_callback_port(auth_url: str) -> int | None:
+    if not is_safe_https_url(auth_url):
+        return None
+    query = urllib.parse.parse_qs(urllib.parse.urlparse(auth_url).query)
+    redirect_uri = (query.get("redirect_uri") or [""])[0]
+    if not redirect_uri:
+        return None
+    parsed = urllib.parse.urlparse(redirect_uri)
+    if parsed.scheme != "http" or parsed.hostname not in LOOPBACK_HOSTS:
+        return None
+    if parsed.port is None or parsed.port < 1 or parsed.port > 65535:
+        return None
+    return parsed.port
+
+
+def extract_auth_code(raw_input: str) -> str:
+    text = raw_input.strip()
+    if text.startswith(("http://", "https://")):
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(text).query)
+        codes = query.get("code") or []
+        if codes and codes[0].strip():
+            return codes[0].strip()
+    return text
+
+
+def run_kubectl(
+    args: list[str],
+    *,
+    input_text: str | None = None,
+    timeout: int = 30,
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["kubectl", *args],
+        input=input_text,
+        text=True,
+        capture_output=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def list_deployments(namespace: str) -> list[str]:
+    res = run_kubectl(["get", "deployments", "-n", namespace, "-o", "jsonpath={.items[*].metadata.name}"])
+    if res.returncode != 0:
+        return []
+    return [name for name in res.stdout.split() if name]
+
+
+def resolve_target(workspace: str, namespace: str) -> tuple[str, str]:
+    """Return (display_name, kubectl_target_ref) pinned to a single Ready pod when possible."""
+    raw = workspace.strip()
+    if not raw or raw.startswith("-") or any(ch.isspace() for ch in raw):
+        raise ValueError(f"Invalid workspace or resource reference: {workspace!r}")
+
+    if raw.startswith("pod/"):
+        res = run_kubectl(["get", raw, "-n", namespace, "-o", "json"])
+        if res.returncode != 0:
+            raise RuntimeError(f"Pod {raw} not found in namespace {namespace}.")
+        return raw, raw
+
+    candidates: list[str]
+    if raw.startswith("deployment/"):
+        candidates = [raw]
+    elif raw.startswith("ws-"):
+        candidates = [f"deployment/{raw}"]
+    else:
+        candidates = [f"deployment/{raw}", f"deployment/ws-{raw}"]
+
+    deploy_ref = ""
+    deploy_data: dict[str, Any] = {}
+    for cand in candidates:
+        res = run_kubectl(["get", cand, "-n", namespace, "-o", "json"])
+        if res.returncode == 0:
+            deploy_ref = cand
+            try:
+                deploy_data = json.loads(res.stdout)
+            except ValueError:
+                deploy_data = {}
+            break
+
+    if not deploy_ref:
+        available = list_deployments(namespace)
+        hint = ""
+        if available:
+            hint = "\nAvailable deployments:\n" + "\n".join(f"  - {name}" for name in available)
+        raise RuntimeError(
+            f"Deployment matching {workspace!r} not found in namespace {namespace}.{hint}"
+        )
+
+    match_labels = ((deploy_data.get("spec") or {}).get("selector") or {}).get("matchLabels") or {}
+    if match_labels:
+        selector = ",".join(f"{k}={v}" for k, v in sorted(match_labels.items()))
+        pods_res = run_kubectl(["get", "pods", "-n", namespace, "-l", selector, "-o", "json"])
+        if pods_res.returncode == 0:
+            try:
+                items = (json.loads(pods_res.stdout).get("items") or [])
+            except ValueError:
+                items = []
+            # Prefer a non-terminating Ready pod, then any non-terminating Running pod.
+            ready_pods = []
+            running_pods = []
+            for pod in items:
+                meta = pod.get("metadata") or {}
+                if meta.get("deletionTimestamp"):
+                    continue
+                name = meta.get("name")
+                status = pod.get("status") or {}
+                if not name or status.get("phase") != "Running":
+                    continue
+                running_pods.append(name)
+                if any(
+                    c.get("type") == "Ready" and c.get("status") == "True"
+                    for c in (status.get("conditions") or [])
+                ):
+                    ready_pods.append(name)
+            chosen = (ready_pods or running_pods or [None])[0]
+            if chosen:
+                return deploy_ref.removeprefix("deployment/"), f"pod/{chosen}"
+
+    return deploy_ref.removeprefix("deployment/"), deploy_ref
+
+
+def ls_rpc(
+    target: str,
+    namespace: str,
+    container: str,
+    port: int,
+    csrf_token: str,
+    method: str,
+    body: dict[str, Any] | None = None,
+) -> tuple[int, Any]:
+    validate_port(port)
+    if not RPC_NAME_RE.match(method):
+        raise ValueError(f"Invalid RPC method name: {method!r}")
+
+    payload = json.dumps(
+        {
+            "port": port,
+            "prefix": SERVICE_PREFIX,
+            "method": method,
+            "csrf_token": csrf_token,
+            "body": body or {},
+        }
+    )
+    res = run_kubectl(
+        ["exec", "-i", "-n", namespace, target, "-c", container, "--", "python3", "-c", REMOTE_RPC_SCRIPT],
+        input_text=payload,
+        timeout=20,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"kubectl exec failed for {method}: {res.stderr.strip() or res.stdout.strip()}")
+
+    try:
+        envelope = json.loads(res.stdout.strip() or "{}")
+    except ValueError as exc:
+        raise RuntimeError(f"Invalid RPC response envelope for {method}: {res.stdout.strip()!r}") from exc
+    status = int(envelope.get("status", 0))
+    if status == 0:
+        raise RuntimeError(f"RPC {method} failed inside container: {envelope.get('error', 'unknown error')}")
+    raw_body = envelope.get("body", "")
+    try:
+        return status, json.loads(raw_body) if raw_body else {}
+    except ValueError:
+        return status, raw_body
+
+
+def check_has_auth(target: str, namespace: str, container: str, port: int, csrf_token: str) -> bool | None:
+    status, data = ls_rpc(target, namespace, container, port, csrf_token, "HasAuthToken")
+    if status == 200 and isinstance(data, dict):
+        return bool(data.get("hasToken"))
+    if status in (404, 405, 501):
+        return None
+    return False
+
+
+def get_login_session(target: str, namespace: str, container: str, port: int, csrf_token: str) -> dict[str, Any] | None:
+    status, data = ls_rpc(target, namespace, container, port, csrf_token, "GetLoginSession")
+    if status == 200 and isinstance(data, dict):
+        return data
+    if status in (404, 405, 501):
+        return None
+    raise RuntimeError(f"GetLoginSession returned HTTP {status}: {data}")
+
+
+def read_fallback_auth_url(target: str, namespace: str, container: str) -> str:
+    res = run_kubectl(
+        ["exec", "-n", namespace, target, "-c", container, "--", "python3", "-c", REMOTE_FALLBACK_URL_SCRIPT],
+        timeout=15,
+    )
+    if res.returncode != 0:
+        return ""
+    candidate = res.stdout.strip()
+    return candidate if is_safe_https_url(candidate) else ""
+
+
+def sync_onboarding(target: str, namespace: str, container: str, port: int, csrf_token: str) -> bool:
+    res = run_kubectl(
+        ["exec", "-n", namespace, target, "-c", container, "--", "python3", "-c", REMOTE_ONBOARDING_STATUS_SCRIPT],
+        timeout=15,
+    )
+    if res.returncode != 0:
+        print(f"Warning: could not check onboarding status: {res.stderr.strip()}", file=sys.stderr)
+        return False
+    try:
+        state = json.loads(res.stdout.strip() or "{}")
+    except ValueError:
+        return False
+    need_onboarding = bool(state.get("need_onboarding"))
+    need_sandbox_disable = bool(state.get("need_sandbox_disable"))
+    if not need_onboarding and not need_sandbox_disable:
+        return False
+
+    body: dict[str, Any] = {
+        "appState": {"agentOnboardingCompleted": "AGENT_ONBOARDING_STATE_COMPLETED"},
+    }
+    if need_sandbox_disable:
+        body["userConfig"] = {
+            "userSettings": {
+                "enableTerminalSandbox": False,
+                "permissionPreset": "AGENT_PERMISSION_PRESET_REQUEST_REVIEW",
+                "autoExecutionPolicy": "CASCADE_COMMANDS_AUTO_EXECUTION_OFF",
+            }
+        }
+    status, data = ls_rpc(target, namespace, container, port, csrf_token, "JetboxWriteState", body)
+    if status != 200:
+        print(f"Warning: JetboxWriteState returned HTTP {status}: {data}", file=sys.stderr)
+        return False
+    print(f"Synced Web Hub onboarding state (sandbox_disabled={need_sandbox_disable}).")
+    return True
+
+
+def open_in_browser(url: str) -> bool:
+    if not is_safe_https_url(url):
+        raise ValueError(f"Refusing to open non-HTTPS URL: {url!r}")
+    opener = shutil.which("open") if platform.system() == "Darwin" else shutil.which("xdg-open")
+    if not opener:
+        return False
+    try:
+        subprocess.Popen(
+            [opener, url],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return True
+    except OSError:
+        return False
+
+
+def local_port_in_use(port: int) -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(0.2)
+        return sock.connect_ex(("127.0.0.1", port)) == 0
+
+
+def wait_for_local_port(port: int, proc: subprocess.Popen[str], timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            return False
+        if local_port_in_use(port):
+            return True
+        time.sleep(0.1)
+    return False
+
+
+def stop_process(proc: subprocess.Popen[str] | None) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=3)
+
+
+def run_loopback_flow(
+    display_name: str,
+    target: str,
+    namespace: str,
+    container: str,
+    http_port: int,
+    csrf_token: str,
+    auth_url: str,
+    callback_port: int,
+    *,
+    no_open: bool,
+    timeout: int,
+) -> int:
+    if local_port_in_use(callback_port):
+        print(
+            f"Error: local port {callback_port} is already in use.\n"
+            f"Retry without port-forwarding using:\n"
+            f"  agy-auth {display_name} --mode auth-code",
+            file=sys.stderr,
+        )
+        return 1
+
+    print(f"Forwarding callback port 127.0.0.1:{callback_port} -> {target}:{callback_port}...")
+    proc = subprocess.Popen(
+        ["kubectl", "port-forward", "-n", namespace, target, f"{callback_port}:{callback_port}"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+
+    prev_sigint = signal.getsignal(signal.SIGINT)
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+
+    def _handle_signal(_signum: int, _frame: Any) -> None:
+        stop_process(proc)
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGINT, _handle_signal)
+    signal.signal(signal.SIGTERM, _handle_signal)
+
+    try:
+        if not wait_for_local_port(callback_port, proc, timeout=5.0):
+            stderr = (proc.stderr.read().strip() if proc.stderr else "")
+            print(
+                f"Error: kubectl port-forward failed for port {callback_port}: {stderr or 'timed out'}\n"
+                f"Try auth-code mode instead:\n"
+                f"  agy-auth {display_name} --mode auth-code",
+                file=sys.stderr,
+            )
+            return 1
+
+        print("\nOAuth URL:")
+        print(f"  {auth_url}\n")
+        if not no_open and open_in_browser(auth_url):
+            print("Opened OAuth URL in your browser. Waiting for authentication to complete...")
+        else:
+            print("Open the URL above in your browser. Waiting for authentication to complete...")
+
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                stderr = (proc.stderr.read().strip() if proc.stderr else "")
+                print(f"Error: port-forward exited before auth completed: {stderr}", file=sys.stderr)
+                return 1
+            time.sleep(2.0)
+            has_auth = check_has_auth(target, namespace, container, http_port, csrf_token)
+            if has_auth is True:
+                stop_process(proc)
+                sync_onboarding(target, namespace, container, http_port, csrf_token)
+                print(f"Authentication completed for {display_name}.")
+                return 0
+
+        print(f"Timed out after {timeout}s waiting for authentication to complete.", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\nCancelled; stopped port-forward.", file=sys.stderr)
+        return 130
+    finally:
+        signal.signal(signal.SIGINT, prev_sigint)
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        stop_process(proc)
+
+
+def run_auth_code_flow(
+    display_name: str,
+    target: str,
+    namespace: str,
+    container: str,
+    http_port: int,
+    csrf_token: str,
+    session: dict[str, Any],
+    *,
+    no_open: bool,
+) -> int:
+    auth_url = str(session.get("authUrl") or "")
+    if session.get("mode") != "LOGIN_SESSION_MODE_AUTH_CODE":
+        status, switched = ls_rpc(
+            target,
+            namespace,
+            container,
+            http_port,
+            csrf_token,
+            "SwitchLoginToAuthCode",
+            {"openBrowser": False},
+        )
+        if status != 200 or not isinstance(switched, dict):
+            print(f"Error: SwitchLoginToAuthCode returned HTTP {status}: {switched}", file=sys.stderr)
+            return 1
+        auth_url = str(switched.get("authUrl") or auth_url)
+
+    if not is_safe_https_url(auth_url):
+        print(f"Error: Login session did not return a valid HTTPS authUrl: {auth_url!r}", file=sys.stderr)
+        return 1
+
+    print("\nAuth-code OAuth URL (no port-forward required):")
+    print(f"  {auth_url}\n")
+    if not no_open:
+        open_in_browser(auth_url)
+
+    for attempt in range(1, 4):
+        try:
+            raw = input("Paste the authorization code (or full redirect URL): ")
+        except (EOFError, KeyboardInterrupt):
+            print("\nCancelled.", file=sys.stderr)
+            return 130
+        code = extract_auth_code(raw)
+        if not code:
+            print("Authorization code cannot be empty.", file=sys.stderr)
+            continue
+
+        status, resp = ls_rpc(
+            target,
+            namespace,
+            container,
+            http_port,
+            csrf_token,
+            "SubmitLoginAuthCode",
+            {"code": code},
+        )
+        if status != 200 or not isinstance(resp, dict):
+            print(f"Error: SubmitLoginAuthCode returned HTTP {status}: {resp}", file=sys.stderr)
+            return 1
+        if resp.get("accepted"):
+            for _ in range(15):
+                if check_has_auth(target, namespace, container, http_port, csrf_token) is True:
+                    break
+                time.sleep(1.0)
+            sync_onboarding(target, namespace, container, http_port, csrf_token)
+            print(f"Authentication completed for {display_name}.")
+            return 0
+        retry_error = resp.get("retryError") or "Authorization code was not accepted."
+        print(f"Attempt {attempt}/3 failed: {retry_error}", file=sys.stderr)
+
+    print("Too many failed authorization code attempts.", file=sys.stderr)
+    return 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="agy-auth",
+        description="Complete Web Hub OAuth sign-in for a remote Antigravity devcontainer pod.",
+    )
+    parser.add_argument(
+        "workspace",
+        nargs="?",
+        help="Workspace/deployment name (e.g. my-app, ws-my-app, deployment/my-app, or pod/<name>).",
+    )
+    parser.add_argument("-n", "--namespace", default=DEFAULT_NAMESPACE, help="Kubernetes namespace.")
+    parser.add_argument("-c", "--container", default=DEFAULT_CONTAINER, help="Container name inside the pod.")
+    parser.add_argument("--port", type=int, default=DEFAULT_HTTP_PORT, help="LanguageServer HTTP port in the pod.")
+    parser.add_argument("--csrf-token", default=DEFAULT_CSRF_TOKEN, help="LanguageServer CSRF token.")
+    parser.add_argument(
+        "--mode",
+        choices=("auto", "loopback", "auth-code"),
+        default="auto",
+        help="Sign-in mode: auto (default), loopback port-forward, or auth-code (no port-forward).",
+    )
+    parser.add_argument("--no-open", action="store_true", help="Print OAuth URL instead of opening a browser.")
+    parser.add_argument("--check", action="store_true", help="Report auth/login-session status without acting.")
+    parser.add_argument("--timeout", type=int, default=300, help="Seconds to wait for loopback callback.")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+
+    try:
+        validate_port(args.port)
+        if args.timeout < 1:
+            raise ValueError(f"Invalid timeout: {args.timeout}")
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    if not args.workspace:
+        parser.print_usage(sys.stderr)
+        available = list_deployments(args.namespace)
+        if available:
+            print(f"\nDeployments in namespace {args.namespace}:", file=sys.stderr)
+            for name in available:
+                print(f"  - {name}", file=sys.stderr)
+        return 2
+
+    try:
+        display_name, target = resolve_target(args.workspace, args.namespace)
+    except (ValueError, RuntimeError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    print(f"Target: {display_name} ({target} in namespace {args.namespace})")
+
+    try:
+        has_auth = check_has_auth(target, args.namespace, args.container, args.port, args.csrf_token)
+        session = get_login_session(target, args.namespace, args.container, args.port, args.csrf_token)
+    except RuntimeError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    if args.check:
+        auth_url = str((session or {}).get("authUrl") or "")
+        callback_port = extract_callback_port(auth_url) if auth_url else None
+        print(
+            json.dumps(
+                {
+                    "target": target,
+                    "hasToken": has_auth,
+                    "loginActive": bool((session or {}).get("active")),
+                    "loginMode": (session or {}).get("mode", ""),
+                    "callbackPort": callback_port,
+                    "hasAuthUrl": bool(auth_url),
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    if has_auth is True and not (session and session.get("active")):
+        print(f"{display_name} is already authenticated.")
+        sync_onboarding(target, args.namespace, args.container, args.port, args.csrf_token)
+        return 0
+
+    if session is None or not session.get("active") or not session.get("authUrl"):
+        # Only fall back to auth URL files when GetLoginSession is unsupported (HTTP 404/405/501)
+        # so we never replay a stale OAuth URL when the server explicitly reports no active login.
+        if session is None and args.mode != "auth-code":
+            fallback_url = read_fallback_auth_url(target, args.namespace, args.container)
+            if fallback_url:
+                callback_port = extract_callback_port(fallback_url)
+                if callback_port is not None:
+                    return run_loopback_flow(
+                        display_name,
+                        target,
+                        args.namespace,
+                        args.container,
+                        args.port,
+                        args.csrf_token,
+                        fallback_url,
+                        callback_port,
+                        no_open=args.no_open,
+                        timeout=args.timeout,
+                    )
+        print(
+            f"No active Web Hub login session found in {display_name}.\n"
+            f"Open your workspace Web Hub URL in a browser, click 'Sign In', and re-run:\n"
+            f"  agy-auth {display_name}",
+            file=sys.stderr,
+        )
+        return 1
+
+    auth_url = str(session.get("authUrl") or "")
+    if not is_safe_https_url(auth_url):
+        print(f"Error: Active login session returned an invalid authUrl: {auth_url!r}", file=sys.stderr)
+        return 1
+
+    session_mode = str(session.get("mode") or "")
+    if args.mode == "auth-code" or (args.mode == "auto" and session_mode == "LOGIN_SESSION_MODE_AUTH_CODE"):
+        return run_auth_code_flow(
+            display_name,
+            target,
+            args.namespace,
+            args.container,
+            args.port,
+            args.csrf_token,
+            session,
+            no_open=args.no_open,
+        )
+
+    callback_port = extract_callback_port(auth_url)
+    if callback_port is None:
+        if args.mode == "loopback":
+            print(
+                f"Error: Could not extract a loopback callback port from authUrl.\n"
+                f"Try: agy-auth {display_name} --mode auth-code",
+                file=sys.stderr,
+            )
+            return 1
+        return run_auth_code_flow(
+            display_name,
+            target,
+            args.namespace,
+            args.container,
+            args.port,
+            args.csrf_token,
+            session,
+            no_open=args.no_open,
+        )
+
+    return run_loopback_flow(
+        display_name,
+        target,
+        args.namespace,
+        args.container,
+        args.port,
+        args.csrf_token,
+        auth_url,
+        callback_port,
+        no_open=args.no_open,
+        timeout=args.timeout,
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
