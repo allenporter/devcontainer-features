@@ -511,12 +511,26 @@ def _check_github_prs(
     }
 
 
-def _collect_pending_sim(sim_data: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def _collect_pending_sim(
+    sim_data: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     pending: list[dict[str, Any]] = []
     regressions: list[dict[str, Any]] = []
+    probation: list[dict[str, Any]] = []
     for p in sim_data.get("problems") or []:
+        st = str(p.get("status") or "active").lower()
+        if st == "retired":
+            continue
         pid = str(p.get("id") or "")
-        pname = str(p.get("name") or "")[:90]
+        pname = redact_secrets(str(p.get("name") or ""))[:90]
+        if st == "probation":
+            probation.append(
+                {
+                    "problem_id": pid,
+                    "problem": pname,
+                    "recurrence_count": p.get("recurrence_count", 1),
+                }
+            )
         for att in p.get("attempts") or []:
             obs = att.get("observed") or {}
             if obs.get("status") == "pending":
@@ -537,7 +551,29 @@ def _collect_pending_sim(sim_data: dict[str, Any]) -> tuple[list[dict[str, Any]]
                         "regressed": redact_secrets(str(reg))[:120],
                     }
                 )
-    return pending, regressions
+    return pending, regressions, probation
+
+
+def _build_known_holdings(dom: dict[str, Any], sim_data: dict[str, Any]) -> dict[str, Any]:
+    """Build compact holdings summary of already-known domain sections and SIM problems."""
+    domain_sections = [
+        redact_secrets(str(sec.get("section") or ""))[:60]
+        for sec in (dom.get("sections") or [])[:20]
+        if str(sec.get("section") or "").strip()
+    ]
+    sim_problems: list[dict[str, str]] = []
+    for p in (sim_data.get("problems") or [])[:25]:
+        sim_problems.append(
+            {
+                "id": str(p.get("id") or ""),
+                "name": redact_secrets(str(p.get("name") or ""))[:70],
+                "status": str(p.get("status") or "active"),
+            }
+        )
+    return {
+        "domain_sections": domain_sections,
+        "sim_problems": sim_problems,
+    }
 
 
 def _render_markdown_brief(payload: dict[str, Any]) -> str:
@@ -557,8 +593,10 @@ def _render_markdown_brief(payload: dict[str, Any]) -> str:
     if fr.get("repeated_failures"):
         lines.append("\n## Repeated Tool/Command Failures")
         for item in fr["repeated_failures"]:
+            convs = int(item.get("distinct_conversations", 1))
+            conv_note = f" ({convs} convs)" if convs > 1 else ""
             lines.append(
-                f"- [{item['conversation']}] `{item['signature']}` x{item['count']}: {item['sample']}"
+                f"- [{item['conversation']}] `{item['signature']}` x{item['count']}{conv_note}: {item['sample']}"
             )
     if fr.get("search_detours"):
         lines.append("\n## Search/List Detours (>=5 steps)")
@@ -578,6 +616,20 @@ def _render_markdown_brief(payload: dict[str, Any]) -> str:
         lines.append("\n## Pending SIM Verifications")
         for pv in payload["pending_verifications"]:
             lines.append(f"- {pv['problem_id']}#{pv['seq']} ({pv['problem']}): {pv['what']}")
+    if payload.get("probation_items"):
+        lines.append("\n## PAWL Probation Rules (Need Layer-1 Check or Recurrence)")
+        for pb in payload["probation_items"]:
+            lines.append(
+                f"- {pb['problem_id']} ({pb['problem']}, recurrences={pb['recurrence_count']})"
+            )
+    holdings = payload.get("known_holdings") or {}
+    if holdings.get("domain_sections") or holdings.get("sim_problems"):
+        lines.append("\n## Known Holdings (Baseline — Do Not Echo)")
+        if holdings.get("domain_sections"):
+            lines.append(f"- DOMAIN.md sections: {', '.join(holdings['domain_sections'])}")
+        if holdings.get("sim_problems"):
+            prob_tags = [f"{p['id']}:{p['name']} [{p['status']}]" for p in holdings["sim_problems"]]
+            lines.append(f"- SIM ledger: {'; '.join(prob_tags)}")
     pr_info = payload.get("pr_activity") or {}
     if pr_info.get("updated_prs"):
         lines.append("\n## Updated PRs")
@@ -595,6 +647,22 @@ def _enforce_brief_budget(payload: dict[str, Any], max_bytes: int) -> dict[str, 
         return payload
 
     # Progressively trim lower-priority slices while preserving headers & pending verifications
+    holdings = payload.get("known_holdings", {})
+    for hkey in ("sim_problems", "domain_sections"):
+        hlist = holdings.get(hkey)
+        if isinstance(hlist, list):
+            while hlist and len(json.dumps(payload).encode("utf-8")) > max_bytes:
+                hlist.pop()
+                payload["truncated"] = True
+                payload["brief"] = _render_markdown_brief(payload)
+
+    probation_items = payload.get("probation_items")
+    if isinstance(probation_items, list):
+        while probation_items and len(json.dumps(payload).encode("utf-8")) > max_bytes:
+            probation_items.pop()
+            payload["truncated"] = True
+            payload["brief"] = _render_markdown_brief(payload)
+
     fr = payload.get("friction", {})
     for key in ("search_detours", "user_corrections", "repeated_failures"):
         items = fr.get(key)
@@ -666,6 +734,34 @@ def _scan_activity(
     has_transcript_activity = changed_convs > 0 and total_new_entries > 0
     should_run = has_transcript_activity or has_pr_activity
 
+    # Cluster repeated_failures by signature across conversations to prevent echo flooding
+    clustered_failures: dict[str, dict[str, Any]] = {}
+    for rf in repeated_failures:
+        sig = str(rf.get("signature") or "tool_error")
+        conv = str(rf.get("conversation") or "")
+        entry = clustered_failures.get(sig)
+        if entry is None:
+            clustered_failures[sig] = {
+                "conversation": conv,
+                "conversations": [conv] if conv else [],
+                "distinct_conversations": 1 if conv else 0,
+                "signature": sig,
+                "count": int(rf.get("count", 1)),
+                "sample": rf.get("sample", ""),
+            }
+        else:
+            entry["count"] += int(rf.get("count", 1))
+            if conv and conv not in entry["conversations"]:
+                entry["conversations"].append(conv)
+                entry["distinct_conversations"] = len(entry["conversations"])
+            if rf.get("sample"):
+                entry["sample"] = rf["sample"]
+
+    deduped_failures = sorted(
+        clustered_failures.values(),
+        key=lambda x: (-int(x.get("distinct_conversations", 1)), -int(x.get("count", 1)), str(x.get("signature", ""))),
+    )
+
     next_cursor = {
         "version": 1,
         "last_sleep_at": utc_now_iso(),
@@ -676,7 +772,7 @@ def _scan_activity(
         "should_run": should_run,
         "changed_conversations": changed_convs,
         "new_entries": total_new_entries,
-        "repeated_failures": repeated_failures[:12],
+        "repeated_failures": deduped_failures[:12],
         "search_detours": search_detours[:12],
         "user_corrections": user_corrections[:12],
         "pr_info": pr_info,
@@ -706,7 +802,8 @@ def sleep_brief(
         check_prs=check_prs,
         repo=repo,
     )
-    pending_verifications, active_regressions = _collect_pending_sim(sim_data)
+    pending_verifications, active_regressions, probation_items = _collect_pending_sim(sim_data)
+    known_holdings = _build_known_holdings(dom, sim_data)
 
     cursor_advanced = False
     if advance_cursor:
@@ -734,6 +831,8 @@ def sleep_brief(
         },
         "pending_verifications": pending_verifications,
         "active_regressions": active_regressions,
+        "probation_items": probation_items,
+        "known_holdings": known_holdings,
         "domain_budget": {
             "bytes": dom["bytes"],
             "budget": dom["budget"],
