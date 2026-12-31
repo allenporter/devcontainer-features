@@ -315,7 +315,9 @@ def _read_engineering_memory_summary(memory_dir: Path) -> dict[str, Any] | None:
                     for prob in problems:
                         if not isinstance(prob, dict):
                             continue
-                        if bool(prob.get("graduation_candidate")) or prob.get("scope") == "template":
+                        if str(prob.get("status") or "").lower() != "retired" and (
+                            bool(prob.get("graduation_candidate")) or prob.get("scope") == "template"
+                        ):
                             graduation_candidates += 1
                         for att in prob.get("attempts") or []:
                             if (

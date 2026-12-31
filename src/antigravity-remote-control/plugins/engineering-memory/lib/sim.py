@@ -25,7 +25,13 @@ VALID_SCOPES: tuple[str, ...] = (
     "integration",
     "model",
 )
-VALID_PROBLEM_STATUSES: tuple[str, ...] = ("active", "monitoring", "resolved")
+VALID_PROBLEM_STATUSES: tuple[str, ...] = (
+    "probation",
+    "active",
+    "monitoring",
+    "resolved",
+    "retired",
+)
 VALID_OBSERVED_STATUSES: tuple[str, ...] = (
     "pending",
     "verified",
@@ -33,6 +39,8 @@ VALID_OBSERVED_STATUSES: tuple[str, ...] = (
     "missed",
     "reverted",
 )
+VALID_REALIZATION_KINDS: tuple[str, ...] = ("guidance", "structural", "both")
+DEFAULT_RECURRENCE_THRESHOLD = 2
 
 
 def normalize_problem_key(raw: str) -> str:
@@ -90,6 +98,108 @@ def _find_problem(data: dict[str, Any], problem_ref: str) -> dict[str, Any] | No
     return None
 
 
+def _merge_rubric(
+    existing: dict[str, Any] | None,
+    *,
+    behavior: str | None = None,
+    context: str | None = None,
+    boundaries: str | None = None,
+    evidence: list[str] | None = None,
+) -> dict[str, Any] | None:
+    """Build or update an implementation-agnostic RHE behavioral rubric."""
+    base = dict(existing or {})
+    merged_evidence = _dedupe_strs([*(base.get("evidence") or []), *(evidence or [])])
+    clean_behavior = (behavior if behavior is not None else str(base.get("behavior") or "")).strip()
+    clean_context = (context if context is not None else str(base.get("context") or "")).strip()
+    clean_boundaries = (
+        boundaries if boundaries is not None else str(base.get("boundaries") or "")
+    ).strip()
+    if not (clean_behavior or clean_context or clean_boundaries or merged_evidence):
+        return None
+    return {
+        "behavior": clean_behavior,
+        "context": clean_context,
+        "boundaries": clean_boundaries,
+        "evidence": merged_evidence,
+    }
+
+
+def _problem_recurrence_count(problem: dict[str, Any]) -> int:
+    """Return explicit recurrence_count or infer from distinct attempt dates."""
+    explicit = problem.get("recurrence_count")
+    if isinstance(explicit, int) and explicit > 0:
+        return explicit
+    dates = {
+        str(att.get("date") or "").strip()
+        for att in (problem.get("attempts") or [])
+        if str(att.get("date") or "").strip()
+    }
+    return max(1, len(dates))
+
+
+def evaluate_problem_readiness(problem: dict[str, Any]) -> dict[str, Any]:
+    """Evaluate RHE applicability screening and PAWL probation/retirement gates."""
+    status = str(problem.get("status") or "active").lower()
+    attempts = list(problem.get("attempts") or [])
+    recurrence_count = _problem_recurrence_count(problem)
+
+    has_layer1_pass = False
+    has_active_regressions = False
+    realization_kinds: set[str] = set()
+    for att in attempts:
+        rk = str(att.get("realization_kind") or "").strip().lower()
+        if rk in VALID_REALIZATION_KINDS:
+            realization_kinds.add(rk)
+        obs = att.get("observed") or {}
+        if obs.get("regressed"):
+            has_active_regressions = True
+        l1 = obs.get("layer1_check") or {}
+        if l1.get("passed") is True and not obs.get("regressed"):
+            has_layer1_pass = True
+
+    rubric = problem.get("rubric") if isinstance(problem.get("rubric"), dict) else {}
+    has_behavior = bool(str(rubric.get("behavior") or "").strip())
+    has_context = bool(str(rubric.get("context") or "").strip())
+    has_boundaries = bool(str(rubric.get("boundaries") or "").strip())
+    applicability_screened = has_context and has_boundaries
+    rubric_complete = (has_behavior or bool(str(problem.get("name") or "").strip())) and applicability_screened
+
+    probation_cleared = (
+        status != "retired"
+        and not has_active_regressions
+        and (has_layer1_pass or recurrence_count >= DEFAULT_RECURRENCE_THRESHOLD)
+    )
+    graduation_ready = probation_cleared and applicability_screened
+
+    missing_gates: list[str] = []
+    if status == "retired":
+        missing_gates.append("problem is retired")
+    if has_active_regressions:
+        missing_gates.append("GUARD P1: active regressions must be resolved")
+    if not probation_cleared and status != "retired":
+        missing_gates.append(
+            "PAWL probation: requires passing Layer-1 --check-cmd or >=2 confirmed recurrences"
+        )
+    if not has_context:
+        missing_gates.append("RHE screening: missing rubric.context (applicable environments/repos)")
+    if not has_boundaries:
+        missing_gates.append("RHE screening: missing rubric.boundaries (exclusion constraints)")
+
+    return {
+        "problem_id": str(problem.get("id") or ""),
+        "status": status,
+        "recurrence_count": recurrence_count,
+        "has_layer1_pass": has_layer1_pass,
+        "has_active_regressions": has_active_regressions,
+        "realization_kinds": sorted(realization_kinds),
+        "rubric_complete": rubric_complete,
+        "applicability_screened": applicability_screened,
+        "probation_cleared": probation_cleared,
+        "graduation_ready": graduation_ready,
+        "missing_gates": missing_gates,
+    }
+
+
 def _next_problem_id(data: dict[str, Any]) -> str:
     existing = {str(p.get("id", "")).upper() for p in data.get("problems") or []}
     nxt = max(1, int(data.get("next_id", 1)))
@@ -112,6 +222,14 @@ def sim_record(
     aliases: list[str] | None = None,
     graduation_candidate: bool | None = None,
     status: str | None = None,
+    rubric_behavior: str | None = None,
+    rubric_context: str | None = None,
+    rubric_boundaries: str | None = None,
+    rubric_evidence: list[str] | None = None,
+    realization_kind: str | None = None,
+    root_cause: str | None = None,
+    recurred: bool = False,
+    recurrence_count: int | None = None,
     memory_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Record a new improvement attempt under an existing or newly opened SIM problem."""
@@ -128,6 +246,15 @@ def sim_record(
         raise ValueError(
             f"Invalid problem status {status!r}; expected one of {VALID_PROBLEM_STATUSES}"
         )
+    clean_realization: str | None = None
+    if realization_kind is not None and str(realization_kind).strip():
+        clean_realization = str(realization_kind).strip().lower()
+        if clean_realization not in VALID_REALIZATION_KINDS:
+            raise ValueError(
+                f"Invalid realization_kind {realization_kind!r}; expected one of {VALID_REALIZATION_KINDS}"
+            )
+    if recurrence_count is not None and recurrence_count < 1:
+        raise ValueError("--recurrence-count must be >= 1")
 
     init_info = init_memory_dir(memory_dir)
     sim_path = Path(init_info["sim_path"])
@@ -147,6 +274,10 @@ def sim_record(
             "pinned_invariants": [],
             "attempts": [],
         }
+        if recurrence_count is not None:
+            target["recurrence_count"] = int(recurrence_count)
+        elif recurred:
+            target["recurrence_count"] = 2
         data["problems"].append(target)
         created_problem = True
     else:
@@ -156,6 +287,22 @@ def sim_record(
             target["graduation_candidate"] = bool(graduation_candidate)
         if scope and not target.get("scope"):
             target["scope"] = clean_scope
+        if recurrence_count is not None:
+            target["recurrence_count"] = int(recurrence_count)
+        elif recurred:
+            target["recurrence_count"] = _problem_recurrence_count(target) + 1
+
+    merged_rubric = _merge_rubric(
+        target.get("rubric") if isinstance(target.get("rubric"), dict) else None,
+        behavior=rubric_behavior,
+        context=rubric_context,
+        boundaries=rubric_boundaries,
+        evidence=rubric_evidence,
+    )
+    if merged_rubric is not None:
+        target["rubric"] = merged_rubric
+    if root_cause is not None and root_cause.strip():
+        target["root_cause_key"] = normalize_problem_key(root_cause)
 
     pid = str(target["id"])
     alias_map: dict[str, str] = data.setdefault("aliases", {})
@@ -175,7 +322,7 @@ def sim_record(
 
     attempts: list[dict[str, Any]] = target.setdefault("attempts", [])
     next_seq = max((int(a.get("seq", 0)) for a in attempts), default=0) + 1
-    attempt = {
+    attempt: dict[str, Any] = {
         "seq": next_seq,
         "date": today_iso(),
         "what": clean_what,
@@ -195,6 +342,8 @@ def sim_record(
             "date": "",
         },
     }
+    if clean_realization is not None:
+        attempt["realization_kind"] = clean_realization
     attempts.append(attempt)
 
     atomic_write_json(sim_path, data)
@@ -205,6 +354,7 @@ def sim_record(
         "problem_name": target["name"],
         "attempt_seq": next_seq,
         "attempt": attempt,
+        "readiness": evaluate_problem_readiness(target),
     }
 
 
@@ -222,9 +372,17 @@ def sim_verify(
     notes: str = "",
     problem_status: str | None = None,
     graduation_candidate: bool | None = None,
+    realization_kind: str | None = None,
     memory_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     """Verify an attempt using GUARD Layer-1 deterministic checks + Proposition 1 pinning."""
+    clean_realization: str | None = None
+    if realization_kind is not None and str(realization_kind).strip():
+        clean_realization = str(realization_kind).strip().lower()
+        if clean_realization not in VALID_REALIZATION_KINDS:
+            raise ValueError(
+                f"Invalid realization_kind {realization_kind!r}; expected one of {VALID_REALIZATION_KINDS}"
+            )
     init_info = init_memory_dir(memory_dir)
     sim_path = Path(init_info["sim_path"])
     _, data = load_sim(memory_dir)
@@ -371,6 +529,8 @@ def sim_verify(
     if layer1_result is not None:
         observed["layer1_check"] = layer1_result
 
+    if clean_realization is not None:
+        attempt["realization_kind"] = clean_realization
     attempt["observed"] = observed
     atomic_write_json(sim_path, data)
 
@@ -383,6 +543,7 @@ def sim_verify(
         "newly_pinned": newly_pinned,
         "unpinned": unpinned,
         "pinning_blocked_reason": pinning_blocked_reason,
+        "readiness": evaluate_problem_readiness(target),
     }
 
 
@@ -430,6 +591,19 @@ def sim_alias(
         target["graduation_candidate"] = bool(target.get("graduation_candidate")) or bool(
             src.get("graduation_candidate")
         )
+        if isinstance(src.get("rubric"), dict):
+            src_rub = src["rubric"]
+            merged_rub = _merge_rubric(
+                target.get("rubric") if isinstance(target.get("rubric"), dict) else None,
+                behavior=src_rub.get("behavior") or None,
+                context=src_rub.get("context") or None,
+                boundaries=src_rub.get("boundaries") or None,
+                evidence=src_rub.get("evidence") or [],
+            )
+            if merged_rub is not None:
+                target["rubric"] = merged_rub
+        if "recurrence_count" in src or "recurrence_count" in target:
+            target["recurrence_count"] = _problem_recurrence_count(target) + _problem_recurrence_count(src)
         src_norm = normalize_problem_key(str(src.get("name", "")))
         if src_norm:
             alias_map[src_norm] = pid
@@ -445,6 +619,241 @@ def sim_alias(
         "alias": norm_alias,
         "problem_id": pid,
         "merged_attempts": merged_attempts,
+    }
+
+
+def sim_graduate(
+    *,
+    problem: str,
+    behavior: str | None = None,
+    context: str | None = None,
+    boundaries: str | None = None,
+    evidence: list[str] | None = None,
+    root_cause: str | None = None,
+    check_only: bool = False,
+    withdraw: bool = False,
+    memory_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Screen a problem via RHE applicability + PAWL probation before flagging for graduation."""
+    init_info = init_memory_dir(memory_dir)
+    sim_path = Path(init_info["sim_path"])
+    _, data = load_sim(memory_dir)
+
+    target = _find_problem(data, problem)
+    if target is None:
+        raise ValueError(f"Problem {problem!r} not found in sim.json")
+    pid = str(target["id"])
+
+    if withdraw:
+        target["graduation_candidate"] = False
+        atomic_write_json(sim_path, data)
+        return {
+            "path": str(sim_path),
+            "problem_id": pid,
+            "graduated": False,
+            "withdrawn": True,
+            "graduation_candidate": False,
+            "readiness": evaluate_problem_readiness(target),
+        }
+
+    merged_rubric = _merge_rubric(
+        target.get("rubric") if isinstance(target.get("rubric"), dict) else None,
+        behavior=behavior,
+        context=context,
+        boundaries=boundaries,
+        evidence=evidence,
+    )
+    if merged_rubric is not None:
+        target["rubric"] = merged_rubric
+    if root_cause is not None and root_cause.strip():
+        target["root_cause_key"] = normalize_problem_key(root_cause)
+    elif not target.get("root_cause_key"):
+        rk_source = (merged_rubric or {}).get("behavior") or target.get("name") or ""
+        norm_rk = normalize_problem_key(str(rk_source))
+        if norm_rk:
+            target["root_cause_key"] = norm_rk
+
+    readiness = evaluate_problem_readiness(target)
+    if check_only:
+        if any(x is not None for x in (behavior, context, boundaries, evidence, root_cause)):
+            atomic_write_json(sim_path, data)
+        return {
+            "path": str(sim_path),
+            "problem_id": pid,
+            "graduated": bool(target.get("graduation_candidate")) and readiness["graduation_ready"],
+            "graduation_candidate": bool(target.get("graduation_candidate")),
+            "readiness": readiness,
+        }
+
+    if not readiness["graduation_ready"]:
+        raise ValueError(
+            f"Cannot graduate {pid}: " + "; ".join(readiness["missing_gates"])
+        )
+
+    target["graduation_candidate"] = True
+    if str(target.get("status") or "").lower() == "probation":
+        target["status"] = "active"
+    target["screened_at"] = today_iso()
+    atomic_write_json(sim_path, data)
+    return {
+        "path": str(sim_path),
+        "problem_id": pid,
+        "graduated": True,
+        "graduation_candidate": True,
+        "readiness": evaluate_problem_readiness(target),
+    }
+
+
+def sim_retire(
+    *,
+    problem: str,
+    reason: str,
+    prune_domain_section: str | None = None,
+    memory_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """PAWL zero-anchored retirement of a stale/net-negative rule while preserving SIM history."""
+    clean_reason = (reason or "").strip()
+    if not clean_reason:
+        raise ValueError("--reason must not be empty when retiring a problem")
+
+    init_info = init_memory_dir(memory_dir)
+    sim_path = Path(init_info["sim_path"])
+    _, data = load_sim(memory_dir)
+
+    target = _find_problem(data, problem)
+    if target is None:
+        raise ValueError(f"Problem {problem!r} not found in sim.json")
+
+    target["status"] = "retired"
+    target["graduation_candidate"] = False
+    target["retired_at"] = today_iso()
+    target["retired_reason"] = clean_reason
+    atomic_write_json(sim_path, data)
+
+    domain_pruned: dict[str, Any] | None = None
+    if prune_domain_section and prune_domain_section.strip():
+        from .domain import domain_set
+
+        domain_pruned = domain_set(
+            section=prune_domain_section.strip(),
+            delete=True,
+            memory_dir=memory_dir,
+        )
+
+    return {
+        "path": str(sim_path),
+        "problem_id": str(target["id"]),
+        "status": "retired",
+        "retired_at": target["retired_at"],
+        "retired_reason": clean_reason,
+        "attempts_preserved": len(target.get("attempts") or []),
+        "domain_pruned": domain_pruned,
+    }
+
+
+def aggregate_candidates(
+    ledgers: list[dict[str, Any]],
+    *,
+    known_holdings: list[str] | None = None,
+) -> dict[str, Any]:
+    """Cluster cross-builder graduation candidates by distinct root cause (Multi-Agent Echo guard)."""
+    known_keys = {
+        normalize_problem_key(k) for k in (known_holdings or []) if normalize_problem_key(k)
+    }
+    clusters: dict[str, dict[str, Any]] = {}
+    suppressed_known: list[dict[str, str]] = []
+
+    for idx, ledger in enumerate(ledgers):
+        if not isinstance(ledger, dict):
+            continue
+        origin = str(
+            ledger.get("origin") or ledger.get("peer") or ledger.get("repo") or f"origin-{idx + 1}"
+        ).strip()
+        problems = ledger.get("problems") or []
+        if not isinstance(problems, list):
+            continue
+        for prob in problems:
+            if not isinstance(prob, dict):
+                continue
+            status = str(prob.get("status") or "active").lower()
+            if status == "retired":
+                continue
+            if not (bool(prob.get("graduation_candidate")) or prob.get("scope") == "template"):
+                continue
+
+            rubric = prob.get("rubric") if isinstance(prob.get("rubric"), dict) else {}
+            rk_raw = (
+                str(prob.get("root_cause_key") or "").strip()
+                or str(rubric.get("behavior") or "").strip()
+                or str(prob.get("name") or "").strip()
+            )
+            rk = normalize_problem_key(rk_raw) or normalize_problem_key(str(prob.get("id") or "unknown"))
+            name_key = normalize_problem_key(str(prob.get("name") or ""))
+
+            if rk in known_keys or (name_key and name_key in known_keys):
+                suppressed_known.append(
+                    {
+                        "origin": origin,
+                        "problem_id": str(prob.get("id") or ""),
+                        "root_cause_key": rk,
+                    }
+                )
+                continue
+
+            readiness = evaluate_problem_readiness(prob)
+            entry = clusters.setdefault(
+                rk,
+                {
+                    "root_cause_key": rk,
+                    "representative_name": str(prob.get("name") or rk_raw),
+                    "distinct_origins": [],
+                    "origin_problems": [],
+                    "raw_mentions": 0,
+                    "screened_origins": 0,
+                    "layer1_verified_origins": 0,
+                    "rubric": rubric if rubric else None,
+                    "_seen_origins": set(),
+                },
+            )
+            entry["raw_mentions"] += 1
+            entry["origin_problems"].append(
+                {
+                    "origin": origin,
+                    "problem_id": str(prob.get("id") or ""),
+                    "graduation_ready": readiness["graduation_ready"],
+                    "has_layer1_pass": readiness["has_layer1_pass"],
+                }
+            )
+            if origin not in entry["_seen_origins"]:
+                entry["_seen_origins"].add(origin)
+                entry["distinct_origins"].append(origin)
+                if readiness["applicability_screened"]:
+                    entry["screened_origins"] += 1
+                if readiness["has_layer1_pass"]:
+                    entry["layer1_verified_origins"] += 1
+            if entry["rubric"] is None and rubric:
+                entry["rubric"] = rubric
+
+    rendered_clusters: list[dict[str, Any]] = []
+    for item in clusters.values():
+        origins = sorted(item.pop("_seen_origins"))
+        item["distinct_origins"] = origins
+        item["origin_count"] = len(origins)
+        rendered_clusters.append(item)
+
+    rendered_clusters.sort(
+        key=lambda c: (-c["origin_count"], -c["layer1_verified_origins"], c["root_cause_key"])
+    )
+    unique_findings = [c for c in rendered_clusters if c["origin_count"] == 1]
+    shared_findings = [c for c in rendered_clusters if c["origin_count"] >= 2]
+
+    return {
+        "total_clusters": len(rendered_clusters),
+        "unique_origin_findings": unique_findings,
+        "cross_builder_findings": shared_findings,
+        "clusters": rendered_clusters,
+        "suppressed_known_count": len(suppressed_known),
+        "suppressed_known": suppressed_known,
     }
 
 
@@ -469,7 +878,8 @@ def sim_show(
         problems = [
             p
             for p in problems
-            if bool(p.get("graduation_candidate")) or p.get("scope") == "template"
+            if str(p.get("status", "")).lower() != "retired"
+            and (bool(p.get("graduation_candidate")) or p.get("scope") == "template")
         ]
 
     return {
@@ -487,14 +897,27 @@ def summarize_sim(data: dict[str, Any]) -> dict[str, Any]:
     pending_verifications = 0
     regressed_items = 0
     graduation_candidate_ids: list[str] = []
-    status_counts = {"active": 0, "monitoring": 0, "resolved": 0}
+    screened_graduation_candidate_ids: list[str] = []
+    status_counts = {
+        "probation": 0,
+        "active": 0,
+        "monitoring": 0,
+        "resolved": 0,
+        "retired": 0,
+    }
 
     for p in problems:
         st = str(p.get("status", "active")).lower()
         if st in status_counts:
             status_counts[st] += 1
-        if bool(p.get("graduation_candidate")) or p.get("scope") == "template":
-            graduation_candidate_ids.append(str(p.get("id", "")))
+        is_grad = st != "retired" and (
+            bool(p.get("graduation_candidate")) or p.get("scope") == "template"
+        )
+        if is_grad:
+            pid = str(p.get("id", ""))
+            graduation_candidate_ids.append(pid)
+            if evaluate_problem_readiness(p)["graduation_ready"]:
+                screened_graduation_candidate_ids.append(pid)
         for att in p.get("attempts") or []:
             obs = att.get("observed") or {}
             if obs.get("status") == "pending":
@@ -504,8 +927,12 @@ def summarize_sim(data: dict[str, Any]) -> dict[str, Any]:
     return {
         "sim_problems": len(problems),
         "status_counts": status_counts,
+        "probation_problems": status_counts["probation"],
+        "retired_problems": status_counts["retired"],
         "pending_verifications": pending_verifications,
         "regressed_items": regressed_items,
         "graduation_candidates": len(graduation_candidate_ids),
         "graduation_candidate_ids": graduation_candidate_ids,
+        "screened_graduation_candidates": len(screened_graduation_candidate_ids),
+        "screened_graduation_candidate_ids": screened_graduation_candidate_ids,
     }

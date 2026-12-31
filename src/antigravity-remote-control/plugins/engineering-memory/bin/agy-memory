@@ -16,10 +16,15 @@ if str(_PLUGIN_ROOT) not in sys.path:
 from lib.domain import DomainBudgetError, domain_set, domain_show  # noqa: E402
 from lib.sim import (  # noqa: E402
     VALID_PROBLEM_STATUSES,
+    VALID_REALIZATION_KINDS,
     VALID_SCOPES,
+    aggregate_candidates,
+    evaluate_problem_readiness,
     load_sim,
     sim_alias,
+    sim_graduate,
     sim_record,
+    sim_retire,
     sim_show,
     sim_verify,
     summarize_sim,
@@ -69,12 +74,15 @@ def _cmd_status(args: argparse.Namespace) -> int:
         )
         print(
             f"  SIM Ledger: {sim_summary['sim_problems']} problems "
-            f"(active={sim_summary['status_counts']['active']}, "
+            f"(probation={sim_summary['status_counts']['probation']}, "
+            f"active={sim_summary['status_counts']['active']}, "
             f"monitoring={sim_summary['status_counts']['monitoring']}, "
-            f"resolved={sim_summary['status_counts']['resolved']}), "
+            f"resolved={sim_summary['status_counts']['resolved']}, "
+            f"retired={sim_summary['status_counts']['retired']}), "
             f"pending={sim_summary['pending_verifications']}, "
             f"regressed={sim_summary['regressed_items']}, "
             f"graduation_candidates={sim_summary['graduation_candidates']} "
+            f"(screened={sim_summary['screened_graduation_candidates']}) "
             f"{sim_summary['graduation_candidate_ids']}"
         )
         print(f"  Last Sleep: {payload['last_sleep_at'] or 'never'}")
@@ -137,20 +145,36 @@ def _cmd_sim_show(args: argparse.Namespace) -> int:
         print(f"Aliases: {len(res['aliases'])} mapped")
     for p in problems:
         flags = []
-        if p.get("graduation_candidate") or p.get("scope") == "template":
-            flags.append("GRADUATION_CANDIDATE")
+        st = str(p.get("status", "active")).lower()
+        readiness = evaluate_problem_readiness(p)
+        if st != "retired" and (p.get("graduation_candidate") or p.get("scope") == "template"):
+            flags.append(
+                "GRADUATION_CANDIDATE:SCREENED"
+                if readiness["graduation_ready"]
+                else "GRADUATION_CANDIDATE:UNSCREENED"
+            )
         flag_str = f" [{', '.join(flags)}]" if flags else ""
         print(
             f"\n[{p['id']}] ({p.get('scope', 'repo')}, {p.get('status', 'active')}){flag_str} "
-            f"{p.get('name', '')} (opened {p.get('opened', '')})"
+            f"{p.get('name', '')} (opened {p.get('opened', '')}, recurrences={readiness['recurrence_count']})"
         )
+        rubric = p.get("rubric") if isinstance(p.get("rubric"), dict) else None
+        if rubric:
+            print(
+                f"  Rubric: behavior={rubric.get('behavior', '')!r} | "
+                f"context={rubric.get('context', '')!r} | "
+                f"boundaries={rubric.get('boundaries', '')!r}"
+            )
+        if p.get("retired_reason"):
+            print(f"  Retired ({p.get('retired_at', '')}): {p['retired_reason']}")
         pinned = p.get("pinned_invariants") or []
         if pinned:
             print(f"  Pinned invariants: {pinned}")
         for att in p.get("attempts") or []:
             obs = att.get("observed") or {}
             obs_status = obs.get("status", "pending")
-            print(f"  #{att['seq']} [{att.get('date', '')}] ({obs_status}) {att.get('what', '')}")
+            rk = f" [{att['realization_kind']}]" if att.get("realization_kind") else ""
+            print(f"  #{att['seq']} [{att.get('date', '')}]{rk} ({obs_status}) {att.get('what', '')}")
             if obs.get("regressed"):
                 print(f"     ! REGRESSED (P1): {obs['regressed']}")
             if obs.get("missed"):
@@ -161,6 +185,9 @@ def _cmd_sim_show(args: argparse.Namespace) -> int:
 
 
 def _cmd_sim_record(args: argparse.Namespace) -> int:
+    effective_status = args.status
+    if effective_status is None and args.probation:
+        effective_status = "probation"
     res = sim_record(
         problem=args.problem,
         what=args.what,
@@ -172,7 +199,15 @@ def _cmd_sim_record(args: argparse.Namespace) -> int:
         predicted=args.predicted,
         aliases=args.alias,
         graduation_candidate=args.graduation_candidate,
-        status=args.status,
+        status=effective_status,
+        rubric_behavior=args.rubric_behavior,
+        rubric_context=args.rubric_context,
+        rubric_boundaries=args.rubric_boundaries,
+        rubric_evidence=args.rubric_evidence,
+        realization_kind=args.realization_kind,
+        root_cause=args.root_cause,
+        recurred=args.recurred,
+        recurrence_count=args.recurrence_count,
         memory_dir=args.dir,
     )
     if args.json:
@@ -197,6 +232,7 @@ def _cmd_sim_verify(args: argparse.Namespace) -> int:
         notes=args.notes,
         problem_status=args.problem_status,
         graduation_candidate=args.graduation_candidate,
+        realization_kind=args.realization_kind,
         memory_dir=args.dir,
     )
     if args.json:
@@ -210,6 +246,99 @@ def _cmd_sim_verify(args: argparse.Namespace) -> int:
             print(f"  + Pinned invariants: {res['newly_pinned']}")
         if res["unpinned"]:
             print(f"  - Unpinned due to regression: {res['unpinned']}")
+    return 0
+
+
+def _cmd_sim_graduate(args: argparse.Namespace) -> int:
+    res = sim_graduate(
+        problem=args.problem,
+        behavior=args.behavior,
+        context=args.context,
+        boundaries=args.boundaries,
+        evidence=args.evidence,
+        root_cause=args.root_cause,
+        check_only=args.check,
+        withdraw=args.withdraw,
+        memory_dir=args.dir,
+    )
+    if args.json:
+        _print_json(res)
+    else:
+        if res.get("withdrawn"):
+            print(f"Withdrew graduation candidate flag on {res['problem_id']}")
+        elif args.check:
+            rd = res["readiness"]
+            state = "READY" if rd["graduation_ready"] else "BLOCKED"
+            print(f"Graduation readiness for {res['problem_id']}: {state}")
+            for gate in rd["missing_gates"]:
+                print(f"  - {gate}")
+        else:
+            print(f"Screened and flagged {res['problem_id']} as graduation candidate")
+    return 0
+
+
+def _cmd_sim_retire(args: argparse.Namespace) -> int:
+    res = sim_retire(
+        problem=args.problem,
+        reason=args.reason,
+        prune_domain_section=args.prune_domain_section,
+        memory_dir=args.dir,
+    )
+    if args.json:
+        _print_json(res)
+    else:
+        pruned = (
+            f" (pruned DOMAIN.md section '{args.prune_domain_section}')"
+            if res.get("domain_pruned")
+            else ""
+        )
+        print(
+            f"Retired {res['problem_id']} (preserved {res['attempts_preserved']} attempts)"
+            f"{pruned}: {res['retired_reason']}"
+        )
+    return 0
+
+
+def _cmd_sim_aggregate(args: argparse.Namespace) -> int:
+    ledgers: list[dict[str, Any]] = []
+    if args.stdin:
+        raw = json.loads(sys.stdin.read() or "[]")
+        if isinstance(raw, dict):
+            ledgers.append(raw)
+        elif isinstance(raw, list):
+            ledgers.extend(x for x in raw if isinstance(x, dict))
+        else:
+            raise ValueError("Expected JSON object or array of ledgers on stdin")
+    for fpath in args.file or ():
+        loaded = json.loads(Path(fpath).read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            if "origin" not in loaded:
+                loaded = {**loaded, "origin": Path(fpath).stem}
+            ledgers.append(loaded)
+        elif isinstance(loaded, list):
+            ledgers.extend(x for x in loaded if isinstance(x, dict))
+        else:
+            raise ValueError(f"Expected JSON object or array in {fpath}")
+
+    if not ledgers:
+        _, local_data = load_sim(args.dir)
+        ledgers.append({"origin": "local", **local_data})
+
+    res = aggregate_candidates(ledgers, known_holdings=args.known)
+    if args.json:
+        _print_json(res)
+    else:
+        print(
+            f"Aggregated {res['total_clusters']} distinct root-cause clusters "
+            f"(unique={len(res['unique_origin_findings'])}, "
+            f"cross_builder={len(res['cross_builder_findings'])}, "
+            f"suppressed_known={res['suppressed_known_count']})"
+        )
+        for c in res["clusters"]:
+            print(
+                f"  - [{c['origin_count']} origins, {c['layer1_verified_origins']} L1-verified] "
+                f"{c['root_cause_key']}: {c['representative_name']} ({c['distinct_origins']})"
+            )
     return 0
 
 
@@ -320,6 +449,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_srec.add_argument("--alias", action="append", default=[])
     p_srec.add_argument("--graduation-candidate", action=argparse.BooleanOptionalAction, default=None)
     p_srec.add_argument("--status", choices=VALID_PROBLEM_STATUSES, default=None)
+    p_srec.add_argument("--probation", action="store_true", help="Open/keep problem in PAWL probation")
+    p_srec.add_argument("--rubric-behavior", default=None, help="RHE desired implementation-agnostic behavior")
+    p_srec.add_argument("--rubric-context", default=None, help="RHE applicable context (repos/envs)")
+    p_srec.add_argument("--rubric-boundaries", default=None, help="RHE boundary constraints/exclusions")
+    p_srec.add_argument("--rubric-evidence", action="append", default=[], help="RHE supporting evidence")
+    p_srec.add_argument("--realization-kind", choices=VALID_REALIZATION_KINDS, default=None)
+    p_srec.add_argument("--root-cause", default=None, help="Canonical root-cause key for anti-echo clustering")
+    p_srec.add_argument("--recurred", action="store_true", help="Increment PAWL recurrence counter")
+    p_srec.add_argument("--recurrence-count", type=int, default=None, help="Explicit PAWL recurrence count")
     p_srec.set_defaults(func=_cmd_sim_record)
 
     p_sver = sub.add_parser("sim-verify", parents=[common], help="GUARD verification for an attempt")
@@ -335,7 +473,43 @@ def build_parser() -> argparse.ArgumentParser:
     p_sver.add_argument("--notes", default="")
     p_sver.add_argument("--problem-status", choices=VALID_PROBLEM_STATUSES, default=None)
     p_sver.add_argument("--graduation-candidate", action=argparse.BooleanOptionalAction, default=None)
+    p_sver.add_argument("--realization-kind", choices=VALID_REALIZATION_KINDS, default=None)
     p_sver.set_defaults(func=_cmd_sim_verify)
+
+    p_sgrad = sub.add_parser(
+        "sim-graduate",
+        parents=[common],
+        help="Screen via RHE applicability + PAWL probation before flagging graduation candidate",
+    )
+    p_sgrad.add_argument("--problem", required=True, help="Problem ID, alias, or name")
+    p_sgrad.add_argument("--behavior", default=None, help="RHE desired behavior")
+    p_sgrad.add_argument("--context", default=None, help="RHE applicable context")
+    p_sgrad.add_argument("--boundaries", default=None, help="RHE boundary constraints/exclusions")
+    p_sgrad.add_argument("--evidence", action="append", default=[], help="RHE supporting evidence")
+    p_sgrad.add_argument("--root-cause", default=None, help="Canonical root-cause key")
+    p_sgrad.add_argument("--check", action="store_true", help="Check readiness without mutating candidate flag")
+    p_sgrad.add_argument("--withdraw", action="store_true", help="Clear graduation_candidate flag")
+    p_sgrad.set_defaults(func=_cmd_sim_graduate)
+
+    p_sret = sub.add_parser(
+        "sim-retire",
+        parents=[common],
+        help="PAWL zero-anchored retirement of stale/net-negative rules (preserves history)",
+    )
+    p_sret.add_argument("--problem", required=True, help="Problem ID, alias, or name")
+    p_sret.add_argument("--reason", required=True, help="Why the rule/problem is retired")
+    p_sret.add_argument("--prune-domain-section", default=None, help="Optional DOMAIN.md section to delete")
+    p_sret.set_defaults(func=_cmd_sim_retire)
+
+    p_sagg = sub.add_parser(
+        "sim-aggregate",
+        parents=[common],
+        help="Cluster graduation candidates by distinct root cause (Multi-Agent Echo guard)",
+    )
+    p_sagg.add_argument("--file", action="append", default=[], help="JSON ledger/sim-show file to aggregate")
+    p_sagg.add_argument("--stdin", action="store_true", help="Read JSON ledger(s) from stdin")
+    p_sagg.add_argument("--known", action="append", default=[], help="Already-known baseline holdings to suppress")
+    p_sagg.set_defaults(func=_cmd_sim_aggregate)
 
     p_salias = sub.add_parser("sim-alias", parents=[common], help="Map an alias or merge problems")
     p_salias.add_argument("--alias", required=True, help="Alias text to map")

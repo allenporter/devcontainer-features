@@ -39,7 +39,17 @@ _load_module(
     submodule_search_locations=[str(ENGMEM_ROOT / "lib")],
 )
 from engmem_lib.domain import DOMAIN_MAX_BYTES, DomainBudgetError, domain_set, domain_show  # noqa: E402
-from engmem_lib.sim import load_sim, sim_alias, sim_record, sim_show, sim_verify  # noqa: E402
+from engmem_lib.sim import (  # noqa: E402
+    aggregate_candidates,
+    evaluate_problem_readiness,
+    load_sim,
+    sim_alias,
+    sim_graduate,
+    sim_record,
+    sim_retire,
+    sim_show,
+    sim_verify,
+)
 from engmem_lib.sleep import MAX_BRIEF_BYTES, redact_secrets, sleep_brief, sleep_commit  # noqa: E402
 from engmem_lib.storage import init_memory_dir  # noqa: E402
 
@@ -255,6 +265,323 @@ class SimAndGuardTests(unittest.TestCase):
 
             grad = sim_show(graduation_candidates_only=True, memory_dir=mem_dir)
             self.assertEqual([p["id"] for p in grad["problems"]], ["P2"])
+
+    def test_rhe_rubric_realization_and_applicability_screened_graduation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            mem_dir = Path(td) / "engmem"
+            init_memory_dir(mem_dir)
+
+            # Backward compatibility: legacy v1 sim.json without rubric/realization_kind loads cleanly
+            legacy_sim = {
+                "version": 1,
+                "next_id": 2,
+                "aliases": {},
+                "problems": [
+                    {
+                        "id": "P1",
+                        "name": "Legacy problem",
+                        "scope": "repo",
+                        "status": "active",
+                        "graduation_candidate": False,
+                        "opened": "2026-12-01",
+                        "pinned_invariants": [],
+                        "attempts": [
+                            {
+                                "seq": 1,
+                                "date": "2026-12-01",
+                                "what": "Legacy fix",
+                                "files": [],
+                                "commit": "",
+                                "provenance": {"model": "", "integrations": []},
+                                "predicted": [],
+                                "observed": {
+                                    "status": "verified",
+                                    "verified": ["ok"],
+                                    "missed": [],
+                                    "regressed": [],
+                                    "notes": "",
+                                    "date": "2026-12-01",
+                                },
+                            }
+                        ],
+                    }
+                ],
+            }
+            (mem_dir / "sim.json").write_text(json.dumps(legacy_sim), encoding="utf-8")
+            _, loaded = load_sim(mem_dir)
+            legacy_readiness = evaluate_problem_readiness(loaded["problems"][0])
+            self.assertFalse(legacy_readiness["applicability_screened"])
+            self.assertFalse(legacy_readiness["graduation_ready"])
+
+            # Record new RHE-annotated problem via CLI
+            cli_rec = _run_cli(
+                "sim-record",
+                "--dir",
+                str(mem_dir),
+                "--problem",
+                "Enforce ruff check in CI and AGENTS.md",
+                "--scope",
+                "template",
+                "--probation",
+                "--realization-kind",
+                "both",
+                "--rubric-behavior",
+                "Run ruff check before committing Python changes",
+                "--rubric-context",
+                "Python cookiecutter builder repositories",
+                "--rubric-evidence",
+                "PR #14 lint check",
+                "--what",
+                "Add ruff check to CI workflow and AGENTS.md",
+                "--json",
+            )
+            self.assertEqual(cli_rec.returncode, 0, cli_rec.stderr)
+            rec_payload = json.loads(cli_rec.stdout)
+            self.assertEqual(rec_payload["problem_id"], "P2")
+            self.assertEqual(rec_payload["attempt"]["realization_kind"], "both")
+            self.assertFalse(rec_payload["readiness"]["probation_cleared"])
+            self.assertFalse(rec_payload["readiness"]["applicability_screened"])
+
+            # Cannot graduate while in probation and missing rubric.boundaries
+            with self.assertRaises(ValueError):
+                sim_graduate(problem="P2", memory_dir=mem_dir)
+
+            # LLM-only verification without Layer-1 --check-cmd keeps single-shot in probation
+            v_llm_only = sim_verify(
+                problem="P2",
+                verified=["Looks good"],
+                memory_dir=mem_dir,
+            )
+            self.assertFalse(v_llm_only["readiness"]["probation_cleared"])
+
+            # Layer-1 passing check clears PAWL probation, but missing boundaries still blocks graduation
+            r_l1 = sim_record(
+                problem="P2",
+                what="Add structural unittest guard",
+                realization_kind="structural",
+                memory_dir=mem_dir,
+            )
+            v_l1 = sim_verify(
+                problem="P2",
+                seq=r_l1["attempt_seq"],
+                check_cmd=f"{sys.executable} -c 'import sys; sys.exit(0)'",
+                memory_dir=mem_dir,
+            )
+            self.assertTrue(v_l1["readiness"]["probation_cleared"])
+            self.assertFalse(v_l1["readiness"]["graduation_ready"])
+
+            # Supplying RHE boundaries via sim-graduate passes screening and promotes from probation -> active
+            grad_cli = _run_cli(
+                "sim-graduate",
+                "--dir",
+                str(mem_dir),
+                "--problem",
+                "P2",
+                "--boundaries",
+                "Exclude non-Python repositories and vault containers",
+                "--json",
+            )
+            self.assertEqual(grad_cli.returncode, 0, grad_cli.stderr)
+            grad_payload = json.loads(grad_cli.stdout)
+            self.assertTrue(grad_payload["graduated"])
+            self.assertTrue(grad_payload["readiness"]["graduation_ready"])
+            self.assertEqual(grad_payload["readiness"]["realization_kinds"], ["both", "structural"])
+
+            p2 = sim_show(problem="P2", memory_dir=mem_dir)["problems"][0]
+            self.assertEqual(p2["status"], "active")
+            self.assertTrue(p2["graduation_candidate"])
+
+            # Withdraw clears graduation_candidate cleanly
+            withdrawn = sim_graduate(problem="P2", withdraw=True, memory_dir=mem_dir)
+            self.assertFalse(withdrawn["graduation_candidate"])
+
+    def test_pawl_recurrence_and_zero_anchored_retirement_prunes_domain_and_telemetry(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ws_root = root / "workspaces"
+            (ws_root / "repo-a").mkdir(parents=True)
+            mem_dir = ws_root / ".persistent" / "engineering-memory"
+            brain_dir = root / "brain"
+            brain_dir.mkdir(parents=True)
+            init_memory_dir(mem_dir)
+
+            domain_set(
+                section="Stale Tool Hint",
+                iff="running legacy tool",
+                content="Use deprecated --old-flag.",
+                memory_dir=mem_dir,
+            )
+            sim_record(
+                problem="Stale tool flag workaround",
+                scope="template",
+                status="probation",
+                what="Try --old-flag",
+                graduation_candidate=True,
+                memory_dir=mem_dir,
+            )
+            # Second recurrence clears PAWL probation even without Layer-1 cmd
+            r2 = sim_record(
+                problem="Stale tool flag workaround",
+                recurred=True,
+                what="Confirmed second occurrence",
+                memory_dir=mem_dir,
+            )
+            self.assertTrue(r2["readiness"]["probation_cleared"])
+            self.assertEqual(r2["readiness"]["recurrence_count"], 2)
+
+            # Zero-anchored retirement marks retired, preserves attempts, prunes DOMAIN.md, and clears telemetry
+            ret_cli = _run_cli(
+                "sim-retire",
+                "--dir",
+                str(mem_dir),
+                "--problem",
+                "P1",
+                "--reason",
+                "Upstream removed --old-flag; rule is net-negative",
+                "--prune-domain-section",
+                "Stale Tool Hint",
+                "--json",
+            )
+            self.assertEqual(ret_cli.returncode, 0, ret_cli.stderr)
+            ret_payload = json.loads(ret_cli.stdout)
+            self.assertEqual(ret_payload["status"], "retired")
+            self.assertEqual(ret_payload["attempts_preserved"], 2)
+            self.assertEqual(domain_show(mem_dir)["sections"], [])
+
+            # Retired template problem must not surface in Agent Card graduation_candidates or pending brief
+            card = discovery_mod.build_agent_card(
+                peer_name="ws-devtools",
+                workspaces_root=ws_root,
+                skills_roots=[],
+            )
+            self.assertEqual(card["engineering_memory"]["graduation_candidates"], 0)
+
+            brief = sleep_brief(memory_dir=mem_dir, brain_dir=brain_dir)
+            self.assertEqual(brief["pending_verifications"], [])
+
+    def test_multi_agent_echo_holdings_clustering_and_sim_aggregate(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mem_dir = root / "engmem"
+            brain_dir = root / "brain"
+            init_memory_dir(mem_dir)
+
+            domain_set(
+                section="Baseline Python",
+                content="- Always use python3 -m unittest.",
+                memory_dir=mem_dir,
+            )
+            sim_record(
+                problem="Known baseline issue",
+                scope="repo",
+                what="Tracked already",
+                memory_dir=mem_dir,
+            )
+
+            # Two conversations hitting the exact same failure signature should cluster cleanly
+            for idx, cid in enumerate(("aaaa1111", "bbbb2222")):
+                _write_transcript(
+                    brain_dir,
+                    cid,
+                    [
+                        {"step_index": 0, "type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "Run checks"},
+                        {"step_index": 1, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "ruff check ."}}]},
+                        {"step_index": 2, "type": "GENERIC", "exit_code": 1, "content": f"ruff failed run 1 ({idx})"},
+                        {"step_index": 3, "type": "PLANNER_RESPONSE", "tool_calls": [{"name": "run_command", "args": {"CommandLine": "ruff check ."}}]},
+                        {"step_index": 4, "type": "GENERIC", "exit_code": 1, "content": f"ruff failed run 2 ({idx})"},
+                    ],
+                )
+
+            brief = sleep_brief(memory_dir=mem_dir, brain_dir=brain_dir)
+            self.assertTrue(brief["should_run"])
+            self.assertEqual(len(brief["friction"]["repeated_failures"]), 1)
+            self.assertEqual(brief["friction"]["repeated_failures"][0]["distinct_conversations"], 2)
+            self.assertIn("Baseline Python", brief["known_holdings"]["domain_sections"])
+            self.assertIn("Known Holdings", brief["brief"])
+
+            # Cross-builder aggregation clusters by distinct root cause & suppresses known holdings
+            ledger_a = root / "ws-devtools.json"
+            ledger_b = root / "ws-calendar.json"
+            ledger_a.write_text(
+                json.dumps(
+                    {
+                        "origin": "ws-devtools",
+                        "problems": [
+                            {
+                                "id": "P1",
+                                "name": "Cookiecutter uv lock drift",
+                                "scope": "template",
+                                "status": "active",
+                                "graduation_candidate": True,
+                                "root_cause_key": "uv lock drift",
+                                "rubric": {"behavior": "Pin uv lock", "context": "Python", "boundaries": "No JS"},
+                                "attempts": [{"seq": 1, "observed": {"status": "verified", "layer1_check": {"passed": True}}}],
+                            },
+                            {
+                                "id": "P2",
+                                "name": "Known already in template",
+                                "scope": "template",
+                                "status": "active",
+                                "graduation_candidate": True,
+                                "attempts": [],
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            ledger_b.write_text(
+                json.dumps(
+                    {
+                        "origin": "ws-calendar",
+                        "problems": [
+                            {
+                                "id": "P4",
+                                "name": "uv.lock mismatch on template sync",
+                                "scope": "template",
+                                "status": "active",
+                                "graduation_candidate": True,
+                                "root_cause_key": "uv lock drift",
+                                "attempts": [],
+                            },
+                            {
+                                "id": "P5",
+                                "name": "CalDAV timezone DST edge case",
+                                "scope": "template",
+                                "status": "active",
+                                "graduation_candidate": True,
+                                "attempts": [],
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            agg_cli = _run_cli(
+                "sim-aggregate",
+                "--file",
+                str(ledger_a),
+                "--file",
+                str(ledger_b),
+                "--known",
+                "Known already in template",
+                "--json",
+            )
+            self.assertEqual(agg_cli.returncode, 0, agg_cli.stderr)
+            agg = json.loads(agg_cli.stdout)
+            self.assertEqual(agg["suppressed_known_count"], 1)
+            self.assertEqual(agg["total_clusters"], 2)
+            self.assertEqual(len(agg["cross_builder_findings"]), 1)
+            self.assertEqual(agg["cross_builder_findings"][0]["distinct_origins"], ["ws-calendar", "ws-devtools"])
+            self.assertEqual(len(agg["unique_origin_findings"]), 1)
+            self.assertEqual(agg["unique_origin_findings"][0]["distinct_origins"], ["ws-calendar"])
+            # Python API direct check
+            direct = aggregate_candidates(
+                [json.loads(ledger_a.read_text()), json.loads(ledger_b.read_text())],
+                known_holdings=["Known already in template"],
+            )
+            self.assertEqual(direct["total_clusters"], 2)
 
 
 class SleepBriefAndFrictionTests(unittest.TestCase):

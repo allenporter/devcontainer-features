@@ -9,6 +9,10 @@ Repository for custom DevContainer Features published to the internal Zot OCI re
 ### 1. `antigravity-remote-control` (`v1.10.1`)
 Installs the Google Antigravity `language_server` (extracted from the upstream `.deb`), native `agy` CLI, local `HostBridgeService` (`127.0.0.1:52423`) for UI-triggered updates, `agy-upgrade` for persistent in-place upgrades stored in `/workspaces/.persistent/bin`, headless `xdg-open` OAuth URL capture, and automatic Web Hub onboarding, Remote Control reconciliation, and token synchronization via `start-antigravity`.
 
+It also bundles two zero-daemon peer-mesh & self-improvement plugins:
+- **[`engineering-memory`](src/antigravity-remote-control/plugins/engineering-memory/README.md)** (`agy-memory`): Builder-side bounded domain memory (`DOMAIN.md` <= 4096B), SIM/GUARD/RHE/PAWL self-improvement ledger (`sim.json`), and evidence-gated Builder Sleep-Time (`sleep-brief`), exposed solely via Sentinel `command(agy-memory)` on `MESH_PROFILE=builder`.
+- **[`mesh`](src/antigravity-remote-control/plugins/mesh/README.md)**: Authenticated peer discovery, Agent Card telemetry (`/.well-known/agent.json`), and `MESH_PROFILE` (`vault` vs. `builder`) sidecar sandboxing.
+
 #### Usage in `.devcontainer/devcontainer.json`:
 
 ```json
