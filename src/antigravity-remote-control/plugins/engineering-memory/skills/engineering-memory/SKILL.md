@@ -12,7 +12,7 @@ Use the **`agy-memory`** CLI for all persistent engineering memory under `/works
 
 ## 1. Preflight & Harness Self-Improvement (SIM + GUARD)
 - **Read full history on preflight**: Run `agy-memory status` and `agy-memory sim-show` (reads the complete `sim.json` ledger with zero lossy retrieval so rejected/reverted tweaks are never repeated).
-- **Inspect domain memory**: Run `agy-memory domain-show` to view `DOMAIN.md` and remaining byte budget (`<= 4096` bytes).
+- **Inspect domain memory**: Run `agy-memory domain-show` to view `DOMAIN.md` and remaining byte budget (`<= 4096` bytes). On builders (`MESH_PROFILE != vault`), `DOMAIN.md` is auto-loaded into every conversation via `plugins/engineering-memory/rules/AGENTS.md`, while `agy-memory domain-show` and `agy-memory sim-show` remain available for explicit inspection and sleep-time updates.
 - **Record attempts before/after harness edits**:
   ```bash
   agy-memory sim-record --problem "Short root-cause hypothesis" --scope repo \

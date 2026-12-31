@@ -6,7 +6,7 @@ Repository for custom DevContainer Features published to the internal Zot OCI re
 
 ## 🚀 Available Features
 
-### 1. `antigravity-remote-control` (`v1.10.0`)
+### 1. `antigravity-remote-control` (`v1.10.1`)
 Installs the Google Antigravity `language_server` (extracted from the upstream `.deb`), native `agy` CLI, local `HostBridgeService` (`127.0.0.1:52423`) for UI-triggered updates, `agy-upgrade` for persistent in-place upgrades stored in `/workspaces/.persistent/bin`, headless `xdg-open` OAuth URL capture, and automatic Web Hub onboarding, Remote Control reconciliation, and token synchronization via `start-antigravity`.
 
 #### Usage in `.devcontainer/devcontainer.json`:
@@ -34,6 +34,8 @@ Installs the Google Antigravity `language_server` (extracted from the upstream `
 | `enableRemoteControl` | `true` | `ANTIGRAVITY_ENABLE_REMOTE_CONTROL` | Reconciles `userSettings.remoteControlEnabled` in `~/.gemini/config/config.json` (including post-start on fresh PVCs) |
 | `enableLocalInterface` | `true` | `ANTIGRAVITY_ENABLE_LOCAL_INTERFACE` | Binds the local Web Hub server to ports `52424` (HTTP) / `52425` (HTTPS); when `false`, uses ephemeral loopback ports |
 | `hostname` | `""` | `ANTIGRAVITY_HOSTNAME` | Sets `userSettings.remoteControlHostname` and `cliRemoteControlHostname` in `~/.gemini/config/config.json` |
+| `gitUserName` | `""` | `ANTIGRAVITY_GIT_USER_NAME` (or `GIT_USER_NAME` / `GIT_AUTHOR_NAME`) | Optional default git `user.name` persisted to `~/.config/git/config` when unset |
+| `gitUserEmail` | `""` | `ANTIGRAVITY_GIT_USER_EMAIL` (or `GIT_USER_EMAIL` / `GIT_AUTHOR_EMAIL`) | Optional default git `user.email` persisted to `~/.config/git/config` when unset |
 
 #### In-Place Persistent Upgrades (`agy-upgrade`):
 ```bash
