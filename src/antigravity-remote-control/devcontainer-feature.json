@@ -1,6 +1,6 @@
 {
     "id": "antigravity-remote-control",
-    "version": "1.10.0",
+    "version": "1.10.1",
     "name": "Antigravity Remote Control & Hub",
     "description": "Installs Google Antigravity Language Server and native agy CLI with full Remote Control, Web UI Hub, HostBridgeService auto-updater, persistent agy-upgrade, peer mesh, and engineering-memory support.",
     "options": {
@@ -23,6 +23,16 @@
             "type": "string",
             "default": "",
             "description": "Custom instance nickname for this devcontainer in the antigravity.google dashboard"
+        },
+        "gitUserName": {
+            "type": "string",
+            "default": "",
+            "description": "Optional default git user.name persisted to ~/.config/git/config when unset"
+        },
+        "gitUserEmail": {
+            "type": "string",
+            "default": "",
+            "description": "Optional default git user.email persisted to ~/.config/git/config when unset"
         }
     },
     "installsAfter": [

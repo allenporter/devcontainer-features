@@ -575,7 +575,8 @@ class SentinelAndTelemetryTests(unittest.TestCase):
             self.assertEqual(telemetry["graduation_candidates"], 1)
             self.assertTrue(telemetry["last_sleep_at"])
 
-    def test_start_antigravity_reconciles_plugin_and_inits_without_clobber(self) -> None:
+    @staticmethod
+    def _extract_start_antigravity() -> str:
         install_text = INSTALL_SH.read_text(encoding="utf-8")
         match = re.search(
             r"cat << 'EOF' > /usr/local/bin/start-antigravity\n(.*?)\nEOF",
@@ -583,11 +584,33 @@ class SentinelAndTelemetryTests(unittest.TestCase):
             re.DOTALL,
         )
         assert match is not None
-        script = match.group(1)
+        return match.group(1) + "\n"
+
+    def _run_engmem_snippet(
+        self,
+        *,
+        home: Path,
+        mem_dir: Path,
+        env_overrides: dict[str, str] | None = None,
+        unset_vars: tuple[str, ...] = (),
+    ) -> subprocess.CompletedProcess[str]:
+        script = self._extract_start_antigravity()
         start_idx = script.index("# Reconcile canonical AGY Engineering Memory plugin")
         end_idx = script.index("# Graceful termination of old language_server")
         snippet = "#!/bin/bash\nset -e\n" + script[start_idx:end_idx]
+        env = {
+            **os.environ,
+            "HOME": str(home),
+            "AGY_ENGMEM_IMAGE_DIR": str(ENGMEM_ROOT),
+            "AGY_MEMORY_DIR": str(mem_dir),
+        }
+        for key in unset_vars:
+            env.pop(key, None)
+        if env_overrides:
+            env.update(env_overrides)
+        return subprocess.run(["bash", "-c", snippet], env=env, capture_output=True, text=True, timeout=15)
 
+    def test_start_antigravity_reconciles_plugin_and_inits_without_clobber(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             home = root / "home"
@@ -597,13 +620,11 @@ class SentinelAndTelemetryTests(unittest.TestCase):
             custom_domain = "# Custom Existing Domain\n\nKeep me intact.\n"
             (mem_dir / "DOMAIN.md").write_text(custom_domain, encoding="utf-8")
 
-            env = {
-                **os.environ,
-                "HOME": str(home),
-                "AGY_ENGMEM_IMAGE_DIR": str(ENGMEM_ROOT),
-                "AGY_MEMORY_DIR": str(mem_dir),
-            }
-            res = subprocess.run(["bash", "-c", snippet], env=env, capture_output=True, text=True, timeout=15)
+            res = self._run_engmem_snippet(
+                home=home,
+                mem_dir=mem_dir,
+                unset_vars=("MESH_PROFILE",),
+            )
             self.assertEqual(res.returncode, 0, res.stderr)
 
             runtime_plugin = home / ".gemini" / "config" / "plugins" / "engineering-memory"
@@ -611,6 +632,164 @@ class SentinelAndTelemetryTests(unittest.TestCase):
             self.assertTrue((runtime_plugin / "skills" / "engineering-memory" / "SKILL.md").is_file())
             self.assertEqual((mem_dir / "DOMAIN.md").read_text(encoding="utf-8"), custom_domain)
             self.assertTrue((mem_dir / "sim.json").is_file())
+
+    def test_start_antigravity_autoloads_domain_md_for_builder_and_unset_profile(self) -> None:
+        for profile in (None, "builder"):
+            with self.subTest(mesh_profile=profile), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                home = root / "home"
+                home.mkdir()
+                mem_dir = root / "persistent" / "engineering-memory"
+                env_overrides = {"MESH_PROFILE": profile} if profile is not None else None
+                unset_vars = ("MESH_PROFILE",) if profile is None else ()
+
+                res = self._run_engmem_snippet(
+                    home=home,
+                    mem_dir=mem_dir,
+                    env_overrides=env_overrides,
+                    unset_vars=unset_vars,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+
+                rules_dir = home / ".gemini" / "config" / "plugins" / "engineering-memory" / "rules"
+                agents_md = rules_dir / "AGENTS.md"
+                self.assertTrue(agents_md.is_symlink())
+                self.assertEqual(agents_md.resolve(), (mem_dir / "DOMAIN.md").resolve())
+                self.assertEqual([p.name for p in rules_dir.iterdir()], ["AGENTS.md"])
+
+    def test_start_antigravity_vault_profile_skips_and_cleans_domain_autoload(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            home.mkdir()
+            mem_dir = root / "persistent" / "engineering-memory"
+            rules_dir = home / ".gemini" / "config" / "plugins" / "engineering-memory" / "rules"
+            rules_dir.mkdir(parents=True)
+            agents_md = rules_dir / "AGENTS.md"
+            agents_md.symlink_to(mem_dir / "DOMAIN.md")
+
+            res = self._run_engmem_snippet(
+                home=home,
+                mem_dir=mem_dir,
+                env_overrides={"MESH_PROFILE": "vault"},
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertFalse(agents_md.exists() or agents_md.is_symlink())
+            self.assertFalse(rules_dir.exists())
+            self.assertTrue((mem_dir / "DOMAIN.md").is_file())
+
+    def test_start_antigravity_seeds_git_identity_without_clobbering(self) -> None:
+        script = self._extract_start_antigravity()
+        start_idx = script.index("# Load build-time feature options")
+        end_idx = script.index("# Stop standalone CLI remote-control daemon")
+        snippet = "#!/bin/bash\nset -e\n" + script[start_idx:end_idx]
+
+        base_unset = (
+            "GIT_USER_NAME",
+            "GIT_USER_EMAIL",
+            "GIT_AUTHOR_NAME",
+            "GIT_AUTHOR_EMAIL",
+            "ANTIGRAVITY_GIT_USER_NAME",
+            "ANTIGRAVITY_GIT_USER_EMAIL",
+            "ANTIGRAVITY_OPTIONS_ENV",
+            "GIT_CONFIG_GLOBAL",
+        )
+
+        # 1. Seed from GIT_USER_NAME / GIT_USER_EMAIL when unset
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            home.mkdir()
+            options_env = root / "options.env"
+            options_env.write_text(
+                "ANTIGRAVITY_GIT_USER_NAME=''\nANTIGRAVITY_GIT_USER_EMAIL=''\n",
+                encoding="utf-8",
+            )
+            env = {**os.environ, "HOME": str(home), "ANTIGRAVITY_OPTIONS_ENV": str(options_env)}
+            for key in base_unset:
+                if key != "ANTIGRAVITY_OPTIONS_ENV":
+                    env.pop(key, None)
+            env.update({"GIT_USER_NAME": "Test Builder", "GIT_USER_EMAIL": "builder@example.test"})
+
+            res = subprocess.run(["bash", "-c", snippet], cwd=str(root), env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(res.returncode, 0, res.stderr)
+
+            xdg_cfg = home / ".config" / "git" / "config"
+            self.assertTrue(xdg_cfg.is_file())
+            self.assertEqual(
+                subprocess.check_output(["git", "config", "--file", str(xdg_cfg), "--get", "user.name"], text=True).strip(),
+                "Test Builder",
+            )
+            self.assertEqual(
+                subprocess.check_output(["git", "config", "--file", str(xdg_cfg), "--get", "user.email"], text=True).strip(),
+                "builder@example.test",
+            )
+
+            # 2. Pre-existing user.name / user.email must NOT be clobbered
+            env["GIT_USER_NAME"] = "Override Attempt"
+            env["GIT_USER_EMAIL"] = "override@example.test"
+            res2 = subprocess.run(["bash", "-c", snippet], cwd=str(root), env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            self.assertEqual(
+                subprocess.check_output(["git", "config", "--file", str(xdg_cfg), "--get", "user.name"], text=True).strip(),
+                "Test Builder",
+            )
+            self.assertEqual(
+                subprocess.check_output(["git", "config", "--file", str(xdg_cfg), "--get", "user.email"], text=True).strip(),
+                "builder@example.test",
+            )
+
+        # 3. Seed from ANTIGRAVITY_GIT_USER_* in options.env and allow runtime env override
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            home.mkdir()
+            options_env = root / "options.env"
+            options_env.write_text(
+                "ANTIGRAVITY_GIT_USER_NAME='Image Default'\nANTIGRAVITY_GIT_USER_EMAIL='image@example.test'\n",
+                encoding="utf-8",
+            )
+            env = {**os.environ, "HOME": str(home), "ANTIGRAVITY_OPTIONS_ENV": str(options_env)}
+            for key in base_unset:
+                if key != "ANTIGRAVITY_OPTIONS_ENV":
+                    env.pop(key, None)
+
+            res = subprocess.run(["bash", "-c", snippet], cwd=str(root), env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            xdg_cfg = home / ".config" / "git" / "config"
+            self.assertEqual(
+                subprocess.check_output(["git", "config", "--file", str(xdg_cfg), "--get", "user.name"], text=True).strip(),
+                "Image Default",
+            )
+            self.assertEqual(
+                subprocess.check_output(["git", "config", "--file", str(xdg_cfg), "--get", "user.email"], text=True).strip(),
+                "image@example.test",
+            )
+
+            # Runtime ANTIGRAVITY_GIT_USER_* overrides empty options.env on a fresh home
+            home2 = root / "home2"
+            home2.mkdir()
+            options_env.write_text(
+                "ANTIGRAVITY_GIT_USER_NAME=''\nANTIGRAVITY_GIT_USER_EMAIL=''\n",
+                encoding="utf-8",
+            )
+            env2 = {
+                **env,
+                "HOME": str(home2),
+                "ANTIGRAVITY_GIT_USER_NAME": "Runtime Env User",
+                "ANTIGRAVITY_GIT_USER_EMAIL": "runtime@example.test",
+            }
+            res2 = subprocess.run(["bash", "-c", snippet], cwd=str(root), env=env2, capture_output=True, text=True, timeout=15)
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            xdg_cfg2 = home2 / ".config" / "git" / "config"
+            self.assertEqual(
+                subprocess.check_output(["git", "config", "--file", str(xdg_cfg2), "--get", "user.name"], text=True).strip(),
+                "Runtime Env User",
+            )
+            self.assertEqual(
+                subprocess.check_output(["git", "config", "--file", str(xdg_cfg2), "--get", "user.email"], text=True).strip(),
+                "runtime@example.test",
+            )
 
 
 if __name__ == "__main__":

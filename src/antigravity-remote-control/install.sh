@@ -49,6 +49,8 @@ echo "$FEATURE_VERSION" > /etc/antigravity/feature-version
 # Guard against bash's built-in $HOSTNAME (container build ID) when hostname option is omitted.
 ENABLE_REMOTE_CONTROL="${ENABLEREMOTECONTROL:-${enableremotecontrol:-"true"}}"
 ENABLE_LOCAL_INTERFACE="${ENABLELOCALINTERFACE:-${enablelocalinterface:-"true"}}"
+GIT_USER_NAME_OPT="${GITUSERNAME:-${gitusername:-""}}"
+GIT_USER_EMAIL_OPT="${GITUSEREMAIL:-${gituseremail:-""}}"
 CUSTOM_HOSTNAME=""
 if [ -f "${SCRIPT_DIR}/devcontainer-features.env" ] && grep -q '^HOSTNAME=' "${SCRIPT_DIR}/devcontainer-features.env" 2>/dev/null; then
     CUSTOM_HOSTNAME="${HOSTNAME:-}"
@@ -64,6 +66,8 @@ cat << EOF > /etc/antigravity/options.env
 ENABLE_REMOTE_CONTROL=$(printf '%q' "${ENABLE_REMOTE_CONTROL}")
 ENABLE_LOCAL_INTERFACE=$(printf '%q' "${ENABLE_LOCAL_INTERFACE}")
 CUSTOM_HOSTNAME=$(printf '%q' "${CUSTOM_HOSTNAME}")
+ANTIGRAVITY_GIT_USER_NAME=$(printf '%q' "${GIT_USER_NAME_OPT}")
+ANTIGRAVITY_GIT_USER_EMAIL=$(printf '%q' "${GIT_USER_EMAIL_OPT}")
 EOF
 chmod 644 /etc/antigravity/options.env
 
@@ -625,6 +629,14 @@ if [ -n "${AGY_MEMORY_DIR:-}" ] || [ -d "/workspaces/.persistent" ] || [ -w "/wo
     fi
 fi
 
+# Auto-load DOMAIN.md on builder containers via rules/AGENTS.md; keep vault containers clean
+if [ "${MESH_PROFILE:-}" = "vault" ]; then
+    rm -f "${ENGMEM_RUNTIME_DIR}/rules/AGENTS.md" && rmdir "${ENGMEM_RUNTIME_DIR}/rules" 2>/dev/null || true
+elif [ -f "${ENGMEM_STATE_DIR}/DOMAIN.md" ]; then
+    mkdir -p "${ENGMEM_RUNTIME_DIR}/rules"
+    ln -sfn "${ENGMEM_STATE_DIR}/DOMAIN.md" "${ENGMEM_RUNTIME_DIR}/rules/AGENTS.md"
+fi
+
 # Graceful termination of old language_server to cleanly flush SQLite databases
 OLD_PIDS=$(pgrep -f "language_server.*--standalone" || true)
 if [ -n "$OLD_PIDS" ]; then
@@ -646,9 +658,12 @@ fi
 ENABLE_REMOTE_CONTROL="true"
 ENABLE_LOCAL_INTERFACE="true"
 CUSTOM_HOSTNAME=""
-if [ -f /etc/antigravity/options.env ]; then
-    # shellcheck disable=SC1091
-    source /etc/antigravity/options.env
+_RUNTIME_ANTIGRAVITY_GIT_USER_NAME="${ANTIGRAVITY_GIT_USER_NAME:-}"
+_RUNTIME_ANTIGRAVITY_GIT_USER_EMAIL="${ANTIGRAVITY_GIT_USER_EMAIL:-}"
+OPTIONS_ENV_FILE="${ANTIGRAVITY_OPTIONS_ENV:-/etc/antigravity/options.env}"
+if [ -r "${OPTIONS_ENV_FILE}" ]; then
+    # shellcheck disable=SC1090
+    source "${OPTIONS_ENV_FILE}"
 fi
 if [ -n "${ANTIGRAVITY_ENABLE_REMOTE_CONTROL:-}" ]; then
     ENABLE_REMOTE_CONTROL="${ANTIGRAVITY_ENABLE_REMOTE_CONTROL}"
@@ -658,6 +673,24 @@ if [ -n "${ANTIGRAVITY_ENABLE_LOCAL_INTERFACE:-}" ]; then
 fi
 if [ -n "${ANTIGRAVITY_HOSTNAME:-}" ]; then
     CUSTOM_HOSTNAME="${ANTIGRAVITY_HOSTNAME}"
+fi
+if [ -n "${_RUNTIME_ANTIGRAVITY_GIT_USER_NAME}" ]; then
+    ANTIGRAVITY_GIT_USER_NAME="${_RUNTIME_ANTIGRAVITY_GIT_USER_NAME}"
+fi
+if [ -n "${_RUNTIME_ANTIGRAVITY_GIT_USER_EMAIL}" ]; then
+    ANTIGRAVITY_GIT_USER_EMAIL="${_RUNTIME_ANTIGRAVITY_GIT_USER_EMAIL}"
+fi
+
+# Persist XDG git identity (~/.config/git/config) when unset without clobbering existing config
+EFFECTIVE_GIT_USER_NAME="${GIT_USER_NAME:-${GIT_AUTHOR_NAME:-${ANTIGRAVITY_GIT_USER_NAME:-}}}"
+EFFECTIVE_GIT_USER_EMAIL="${GIT_USER_EMAIL:-${GIT_AUTHOR_EMAIL:-${ANTIGRAVITY_GIT_USER_EMAIL:-}}}"
+if [ -n "${EFFECTIVE_GIT_USER_NAME}" ] && [ -z "$(git config --get user.name 2>/dev/null || true)" ]; then
+    mkdir -p "${HOME}/.config/git"
+    git config --file "${HOME}/.config/git/config" user.name "${EFFECTIVE_GIT_USER_NAME}"
+fi
+if [ -n "${EFFECTIVE_GIT_USER_EMAIL}" ] && [ -z "$(git config --get user.email 2>/dev/null || true)" ]; then
+    mkdir -p "${HOME}/.config/git"
+    git config --file "${HOME}/.config/git/config" user.email "${EFFECTIVE_GIT_USER_EMAIL}"
 fi
 
 RC_ENABLED_JSON="true"
